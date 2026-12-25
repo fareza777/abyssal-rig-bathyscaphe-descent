@@ -1,0 +1,559 @@
+:root {
+  --safe-top: max(env(safe-area-inset-top, 0px), var(--native-safe-top, 0px));
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--native-safe-bottom, 0px));
+  --font-ui: 'Segoe UI', system-ui, -apple-system, BlinkMacSystemFont, Roboto, sans-serif;
+  --font-mono: 'Cascadia Mono', 'SFMono-Regular', Consolas, monospace;
+
+  /* LIGHT MODE (DEFAULT — High-Contrast Sunlit Marine Research Barge & Turquoise Optics) */
+  --bg-page: linear-gradient(180deg, #DCF4FA 0%, #B8E5F0 46%, #88D0DF 100%);
+  --bg-deck: rgba(248, 252, 253, 0.97);
+  --bg-plate: #F8FCFD;
+  --bg-plate-alt: #E7F3F7;
+  --bg-inset: #D2E7EE;
+  --ink-primary: #071D2B;
+  --ink-secondary: #15374A;
+  --ink-muted: #2C5266;
+  --text-gold: #7A4C02;
+  --text-teal: #056A7D;
+  --text-green: #0B7849;
+  --text-warn: #B84C00;
+  --text-danger: #B82214;
+  --brass-main: #C48E24;
+  --brass-dark: #7D540B;
+  --brass-light: #F7DA84;
+  --safety-yellow: #F5BB0A;
+  --safety-yellow-ink: #171100;
+  --turquoise: #0888A0;
+  --turquoise-bright: #12B8C9;
+  --amber-warn: #D96408;
+  --danger-red: #C62B1A;
+  --emerald-ok: #0E8752;
+  --panel-img: url('/assets/baked/ui/ui_panel_light.png');
+  --dial-face-bg: radial-gradient(circle at 38% 32%, #FFFFFF 0%, #EFF7FA 68%, #D3E6EE 100%);
+  --dial-tick: #1D4154;
+  --shadow-plate: 0 8px 22px rgba(7, 38, 56, 0.16);
+}
+
+[data-theme='dark'] {
+  /* DARK MODE — High-Contrast Deep-Sea Night Bridge Console */
+  --bg-page: linear-gradient(180deg, #06131E 0%, #0A1E2E 52%, #050F19 100%);
+  --bg-deck: rgba(10, 24, 36, 0.97);
+  --bg-plate: #0F2334;
+  --bg-plate-alt: #163044;
+  --bg-inset: #081520;
+  --ink-primary: #F3FBFE;
+  --ink-secondary: #CAE5F0;
+  --ink-muted: #9AC3D6;
+  --text-gold: #FFD76B;
+  --text-teal: #5BF0FF;
+  --text-green: #4DF0A6;
+  --text-warn: #FFAD4E;
+  --text-danger: #FF7866;
+  --brass-main: #DDA539;
+  --brass-dark: #946515;
+  --brass-light: #FCE29A;
+  --safety-yellow: #F5BC12;
+  --safety-yellow-ink: #141002;
+  --turquoise: #24D2E2;
+  --turquoise-bright: #56F5F8;
+  --amber-warn: #FF9436;
+  --danger-red: #FF6250;
+  --emerald-ok: #38E396;
+  --panel-img: url('/assets/baked/ui/ui_panel_dark.png');
+  --dial-face-bg: radial-gradient(circle at 38% 32%, #1A374C 0%, #0D2030 70%, #06121C 100%);
+  --dial-tick: #A8D4E6;
+  --shadow-plate: 0 10px 26px rgba(0, 0, 0, 0.58);
+}
+
+* {
+  box-sizing: border-box;
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  font-family: var(--font-ui);
+  font-size: 14px;
+  color: var(--ink-primary);
+  background: #07060c;
+  touch-action: none;
+}
+
+.app-shell {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  max-width: 520px;
+  margin: 0 auto;
+  overflow: hidden;
+  background: var(--bg-page);
+  display: flex;
+  flex-direction: column;
+  box-shadow: 0 0 42px rgba(0, 0, 0, 0.5);
+}
+
+/* Justified concise narrative prose (F7 Developer Standard — legible 14px) */
+.justified-copy {
+  text-align: justify;
+  text-justify: inter-word;
+  hyphens: auto;
+  line-height: 1.5;
+  font-size: 13.5px;
+}
+
+/* Custom Blender-Baked 9-Slice Riveted Marine Instrumentation Plate */
+.marine-plate {
+  position: relative;
+  background: var(--bg-plate);
+  border-style: solid;
+  border-width: 13px;
+  border-image-source: var(--panel-img);
+  border-image-slice: 34 fill;
+  border-image-repeat: stretch;
+  box-shadow: var(--shadow-plate);
+  border-radius: 10px;
+  animation: springPop 260ms cubic-bezier(0.22, 1.25, 0.36, 1) both;
+}
+
+.marine-plate-compact {
+  position: relative;
+  background: var(--bg-plate);
+  border-style: solid;
+  border-width: 9px;
+  border-image-source: var(--panel-img);
+  border-image-slice: 32 fill;
+  border-image-repeat: stretch;
+  box-shadow: var(--shadow-plate);
+  border-radius: 9px;
+  animation: cardRise 240ms cubic-bezier(0.22, 1.15, 0.36, 1) both;
+}
+
+/* Industrial Safety-Yellow & Machined Brass Action Switch Button with Specular Sheen */
+.brass-btn {
+  position: relative;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 12px 16px;
+  border-radius: 10px;
+  border: 2px solid var(--brass-dark);
+  background: linear-gradient(180deg, #FFE678 0%, var(--safety-yellow) 48%, #CC8E04 100%);
+  color: var(--safety-yellow-ink);
+  font-weight: 900;
+  font-size: 14px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  box-shadow: inset 0 2px 1px rgba(255, 255, 255, 0.7), inset 0 -2px 3px rgba(85, 50, 0, 0.45), 0 4px 12px rgba(8, 32, 48, 0.25);
+  cursor: pointer;
+  transition: transform 110ms cubic-bezier(0.22, 1.5, 0.36, 1), filter 120ms ease, box-shadow 120ms ease;
+}
+
+.brass-btn::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: -85%;
+  width: 55%;
+  height: 100%;
+  background: linear-gradient(105deg, transparent 0%, rgba(255, 255, 255, 0.38) 50%, transparent 100%);
+  pointer-events: none;
+}
+
+.brass-btn-hero::after {
+  animation: brassSheen 3.6s ease-in-out infinite;
+}
+
+.brass-btn:active {
+  transform: translateY(2px) scale(0.96);
+  filter: brightness(0.95);
+}
+
+.brass-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.brass-btn-secondary {
+  background: linear-gradient(180deg, var(--bg-plate) 0%, var(--bg-inset) 100%);
+  color: var(--ink-primary);
+  border: 2px solid var(--brass-main);
+  box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.35), 0 3px 8px rgba(8, 32, 48, 0.18);
+}
+
+.brass-btn-teal {
+  background: linear-gradient(180deg, #25DCEB 0%, #098BA2 54%, #066275 100%);
+  color: #FFFFFF;
+  border: 2px solid #044653;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+
+.brass-btn-danger {
+  background: linear-gradient(180deg, #F26B50 0%, #C7321E 60%, #8E1B0E 100%);
+  color: #FFFFFF;
+  border: 2px solid #5E1108;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+
+/* Engraved Brass Section Strip — Crisp Legible 11.5px */
+.brass-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  background: linear-gradient(180deg, #FCE395 0%, #D99F2C 58%, #A26E12 100%);
+  color: #1A1100;
+  font-weight: 900;
+  font-size: 11.5px;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7), 0 2px 5px rgba(0, 0, 0, 0.22);
+}
+
+/* Analog Circular Brass Gauge */
+.analog-gauge {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.analog-gauge.jitter {
+  animation: gaugeJitter 180ms linear infinite;
+}
+
+.analog-gauge-face {
+  position: absolute;
+  inset: 10%;
+  border-radius: 50%;
+  background: var(--dial-face-bg);
+  box-shadow: inset 0 3px 8px rgba(0, 20, 32, 0.38);
+  overflow: hidden;
+}
+
+.analog-gauge-glass {
+  position: absolute;
+  inset: 10%;
+  border-radius: 50%;
+  background: linear-gradient(135deg, rgba(255, 255, 255, 0.44) 0%, rgba(255, 255, 255, 0.06) 40%, transparent 52%, rgba(255, 255, 255, 0.12) 100%);
+  pointer-events: none;
+}
+
+.analog-gauge-bezel {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+}
+
+.warning-bulb {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  border: 1.5px solid var(--brass-dark);
+  background: #3A2510;
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.65);
+}
+
+.warning-bulb.lit {
+  background: radial-gradient(circle at 35% 35%, #FFF4A8 0%, #FF8C14 55%, #C43B00 100%);
+  box-shadow: 0 0 12px #FF8C14, 0 0 5px #FFF4A8;
+  animation: bulb-pulse 0.55s infinite alternate;
+}
+
+/* Pressurized Glass Cargo Hopper */
+.cargo-hopper {
+  position: relative;
+  width: 60px;
+  height: 142px;
+  flex-shrink: 0;
+}
+
+.cargo-hopper-tube {
+  position: absolute;
+  left: 9px;
+  right: 9px;
+  top: 14px;
+  bottom: 14px;
+  border-radius: 6px;
+  background: linear-gradient(90deg, rgba(8, 36, 52, 0.78) 0%, rgba(24, 96, 118, 0.38) 35%, rgba(205, 248, 255, 0.26) 75%, rgba(8, 36, 52, 0.78) 100%);
+  border: 1px solid rgba(185, 240, 250, 0.5);
+  overflow: hidden;
+  box-shadow: inset 0 0 10px rgba(0, 0, 0, 0.5);
+}
+
+.cargo-hopper-shine {
+  position: absolute;
+  left: 4px;
+  top: 0;
+  bottom: 0;
+  width: 7px;
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.58) 0%, rgba(255, 255, 255, 0.14) 100%);
+  pointer-events: none;
+}
+
+.cargo-hopper-frame {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  pointer-events: none;
+}
+
+/* Rotary & Tactile Dive Trigger Buttons with Custom 3D GUI Icons */
+.tactile-trigger {
+  position: relative;
+  width: 72px;
+  height: 72px;
+  border-radius: 50%;
+  border: 2.5px solid var(--brass-main);
+  background: radial-gradient(circle at 35% 28%, #264F64 0%, #0D2332 76%, #05111A 100%);
+  color: #F6FCFE;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.52), inset 0 2px 2px rgba(255, 255, 255, 0.24);
+  cursor: pointer;
+  padding: 0;
+  transition: transform 90ms cubic-bezier(0.22, 1.5, 0.36, 1), box-shadow 140ms ease;
+}
+
+.tactile-trigger:active {
+  transform: scale(0.89);
+}
+
+.tactile-trigger.ready-teal {
+  border-color: #36F2E8;
+  box-shadow: 0 0 16px rgba(54, 242, 232, 0.5), inset 0 2px 3px rgba(255, 255, 255, 0.3);
+}
+
+.tactile-trigger.ready-gold {
+  border-color: #FFD042;
+  box-shadow: 0 0 16px rgba(255, 208, 66, 0.5), inset 0 2px 3px rgba(255, 255, 255, 0.3);
+}
+
+.tactile-trigger.ready-amber {
+  border-color: #FF9436;
+  box-shadow: 0 0 16px rgba(255, 148, 54, 0.5), inset 0 2px 3px rgba(255, 255, 255, 0.3);
+}
+
+/* Marine Console Navigation Deck Tabs with Custom 3D Icons */
+.console-nav {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--bg-deck);
+  border-top: 3px solid var(--brass-main);
+  box-shadow: 0 -4px 18px rgba(6, 26, 40, 0.2);
+}
+
+.console-tab {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  padding: 6px 4px;
+  border-radius: 10px;
+  border: 2px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  font-weight: 800;
+  font-size: 11.5px;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: transform 110ms cubic-bezier(0.22, 1.4, 0.36, 1), background 140ms ease, color 140ms ease;
+}
+
+.console-tab:active {
+  transform: scale(0.94);
+}
+
+.console-tab.active {
+  background: linear-gradient(180deg, rgba(245, 187, 10, 0.26) 0%, rgba(196, 142, 36, 0.16) 100%);
+  border-color: var(--brass-main);
+  color: var(--ink-primary);
+}
+
+/* AdMob Safe-Area Banner Slot */
+.ad-banner-dock {
+  width: 100%;
+  min-height: 54px;
+  padding: 6px 12px;
+  padding-bottom: calc(6px + var(--safe-bottom));
+  background: linear-gradient(180deg, #0D2230 0%, #07141E 100%);
+  border-top: 2px solid var(--brass-dark);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: #E3F5FB;
+  font-size: 12px;
+  font-weight: 600;
+  flex-shrink: 0;
+}
+
+/* Modal Backdrop with Spring Entry */
+.modal-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  background: rgba(4, 16, 26, 0.78);
+  backdrop-filter: blur(5px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(14px + var(--safe-top)) 14px calc(14px + var(--safe-bottom));
+  animation: fadeIn 180ms ease-out both;
+}
+
+.modal-scroll {
+  width: 100%;
+  max-height: 100%;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--brass-main) transparent;
+}
+
+/* High-Contrast Rarity Pills (Light & Dark readable!) */
+.rarity-common { color: var(--ink-secondary); border-color: var(--ink-muted); background: rgba(120, 155, 175, 0.16); }
+.rarity-uncommon { color: var(--text-green); border-color: var(--emerald-ok); background: rgba(20, 168, 104, 0.14); }
+.rarity-rare { color: var(--text-teal); border-color: var(--turquoise); background: rgba(18, 164, 210, 0.16); }
+.rarity-prototype { color: var(--text-warn); border-color: var(--amber-warn); background: rgba(235, 118, 28, 0.18); }
+
+.tag-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  border: 1.5px solid currentColor;
+  background: rgba(128, 170, 190, 0.10);
+}
+
+.clean-scroll {
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+  scrollbar-color: var(--brass-main) transparent;
+}
+
+/* Reusable Premium Tweens & Keyframe Animations */
+.sub-bob {
+  animation: subBob 3.2s ease-in-out infinite;
+}
+
+.card-rise {
+  animation: cardRise 320ms cubic-bezier(0.22, 1.15, 0.36, 1) both;
+}
+
+.cine-kenburns {
+  animation: cineKenBurns 7.5s ease-out forwards;
+}
+
+.cine-sprite-reveal {
+  animation: springPop 520ms cubic-bezier(0.22, 1.28, 0.36, 1) both;
+}
+
+.sonar-pulse-ring {
+  position: absolute;
+  width: 210px;
+  height: 210px;
+  border-radius: 50%;
+  border: 3px solid #2CEAE0;
+  animation: sonarPulseRing 2.2s ease-out infinite;
+  pointer-events: none;
+}
+
+.stratum-banner-tween {
+  animation: strataBanner 3.1s cubic-bezier(0.22, 1.1, 0.36, 1) forwards;
+}
+
+.warning-strobe {
+  animation: warningStrobe 0.7s ease-in-out infinite alternate;
+}
+
+@keyframes fadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes springPop {
+  0% { opacity: 0; transform: scale(0.92) translateY(10px); }
+  70% { opacity: 1; transform: scale(1.015) translateY(-2px); }
+  100% { opacity: 1; transform: scale(1) translateY(0); }
+}
+
+@keyframes cardRise {
+  0% { opacity: 0; transform: translateY(12px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes subBob {
+  0%, 100% { transform: translateY(0px) rotate(-1.5deg); }
+  50% { transform: translateY(-7px) rotate(1.5deg); }
+}
+
+@keyframes brassSheen {
+  0%, 72% { left: -85%; }
+  100% { left: 135%; }
+}
+
+@keyframes bulb-pulse {
+  from { opacity: 0.72; transform: scale(0.95); }
+  to { opacity: 1; transform: scale(1.16); }
+}
+
+@keyframes gaugeJitter {
+  0% { transform: translate(0px, 0px); }
+  25% { transform: translate(1px, -1px); }
+  50% { transform: translate(-1px, 1px); }
+  75% { transform: translate(1px, 1px); }
+  100% { transform: translate(0px, 0px); }
+}
+
+@keyframes cineKenBurns {
+  0% { transform: scale(1.02) translateY(0%); }
+  100% { transform: scale(1.14) translateY(-3.5%); }
+}
+
+@keyframes sonarPulseRing {
+  0% { transform: scale(0.45); opacity: 0.9; }
+  100% { transform: scale(1.55); opacity: 0; }
+}
+
+@keyframes strataBanner {
+  0% { opacity: 0; transform: translate(-50%, -18px) scale(0.92); }
+  14% { opacity: 1; transform: translate(-50%, 0px) scale(1.02); }
+  82% { opacity: 1; transform: translate(-50%, 0px) scale(1); }
+  100% { opacity: 0; transform: translate(-50%, -12px) scale(0.96); }
+}
+
+@keyframes warningStrobe {
+  from { box-shadow: 0 0 8px rgba(255, 86, 48, 0.55); }
+  to { box-shadow: 0 0 18px rgba(255, 168, 48, 0.95); }
+}

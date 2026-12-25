@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Abyssal Rig</string>
+    <string name="title_activity_main">Abyssal Rig</string>
+    <string name="package_name">com.f7developer.abyssalrig</string>
+    <string name="custom_url_scheme">com.f7developer.abyssalrig</string>
+</resources>

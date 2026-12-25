@@ -1,0 +1,17 @@
+node_modules/
+dist/
+release/
+assets_raw/
+*.keystore
+*.jks
+keystore.properties
+local.properties
+.gradle/
+android/app/build/
+android/build/
+android/.gradle/
+android/app/release/
+android/local.properties
+.DS_Store
+Thumbs.db
+*.log

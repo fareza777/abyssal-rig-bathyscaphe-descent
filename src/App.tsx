@@ -1,0 +1,286 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import { foleyAudio } from './audio/foleyAudio';
+import { BargeDrydock } from './components/BargeDrydock';
+import { CinematicIntro } from './components/CinematicIntro';
+import { DiveScreen } from './components/DiveScreen';
+import { DualSplashScreen } from './components/DualSplashScreen';
+import { DailyRewardsModal, OfflineRewardModal, OnboardingModal, RunSummaryModal } from './components/MetaModals';
+import { computeOfflineReward, getTodayDateStr, loadSave, type OfflineWinchReward, writeSave } from './game/saveSystem';
+import type { DiveMode, OreId, RunSummary, SaveDataV1 } from './game/types';
+import { DAILY_REWARDS, HULL_MAP, WINCH_CHECKPOINTS } from './game/worldData';
+import { f7Bridge } from './native/f7Bridge';
+
+export const App: React.FC = () => {
+  const [save, setSave] = useState<SaveDataV1>(() => loadSave());
+  const [screen, setScreen] = useState<'splash' | 'intro' | 'barge' | 'dive'>('splash');
+  const [activeDive, setActiveDive] = useState<{ mode: DiveMode; startDepthM: number }>({
+    mode: 'expedition',
+    startDepthM: 0,
+  });
+
+  const [bannerVisible, setBannerVisible] = useState(false);
+  const [showOnboarding, setShowOnboarding] = useState(false);
+  const [showDaily, setShowDaily] = useState(false);
+  const [offlineReward, setOfflineReward] = useState<OfflineWinchReward | null>(null);
+  const [lastSummary, setLastSummary] = useState<RunSummary | null>(null);
+
+  const updateSave = useCallback((updater: (prev: SaveDataV1) => SaveDataV1) => {
+    setSave((prev) => {
+      const next = updater(prev);
+      writeSave(next);
+      return next;
+    });
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.setAttribute('data-theme', save.settings.theme);
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute('content', save.settings.theme === 'dark' ? '#06131E' : '#DCF4FA');
+    }
+    foleyAudio.configure(save.settings.sfxEnabled, save.settings.ambientEnabled);
+    f7Bridge.setHapticsEnabled(save.settings.hapticsEnabled);
+    f7Bridge.setRemoveAdsOwned(save.removeAdsOwned);
+  }, [save.settings, save.removeAdsOwned]);
+
+  useEffect(() => {
+    const unsub = f7Bridge.subscribeBanner((vis) => setBannerVisible(vis));
+    void f7Bridge.initialize((owned) => {
+      if (owned) {
+        updateSave((p) => (p.removeAdsOwned ? p : { ...p, removeAdsOwned: true }));
+      }
+    });
+    const onVis = () => {
+      if (document.hidden) {
+        foleyAudio.stopAmbient();
+      } else if (screen === 'barge') {
+        foleyAudio.setAmbientMode('surface');
+      } else if (screen === 'dive' || screen === 'intro') {
+        foleyAudio.setAmbientMode('underwater');
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      unsub();
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [screen, updateSave]);
+
+  const today = getTodayDateStr();
+  const canClaimDaily = save.lastDailyClaimDate !== today;
+
+  const enterBarge = () => {
+    setScreen('barge');
+    void f7Bridge.setBannerVisible(true);
+    foleyAudio.setAmbientMode('surface');
+    if (!save.onboardingComplete) {
+      setShowOnboarding(true);
+    } else {
+      const off = computeOfflineReward(save);
+      if (off) setOfflineReward(off);
+    }
+  };
+
+  const handleSplashComplete = () => {
+    if (!save.introSeen) {
+      void f7Bridge.setBannerVisible(false);
+      setScreen('intro');
+    } else {
+      enterBarge();
+    }
+  };
+
+  const handleIntroComplete = () => {
+    updateSave((p) => (p.introSeen ? p : { ...p, introSeen: true }));
+    enterBarge();
+  };
+
+  const handleLaunchDive = (mode: DiveMode, startDepthM: number) => {
+    setLastSummary(null);
+    setActiveDive({ mode, startDepthM });
+    setScreen('dive');
+  };
+
+  const handleDiscoverOre = useCallback(
+    (oreId: OreId) => {
+      updateSave((prev) =>
+        prev.discoveredOres.includes(oreId) ? prev : { ...prev, discoveredOres: [...prev.discoveredOres, oreId] }
+      );
+    },
+    [updateSave]
+  );
+
+  const handleBossDefeated = useCallback(
+    (bossId: string) => {
+      updateSave((prev) =>
+        prev.defeatedBosses.includes(bossId) ? prev : { ...prev, defeatedBosses: [...prev.defeatedBosses, bossId] }
+      );
+    },
+    [updateSave]
+  );
+
+  const handleModuleInstalled = useCallback(
+    (moduleId: string) => {
+      updateSave((prev) => ({
+        ...prev,
+        discoveredModules: prev.discoveredModules.includes(moduleId)
+          ? prev.discoveredModules
+          : [...prev.discoveredModules, moduleId],
+        stats: { ...prev.stats, modulesInstalledTotal: prev.stats.modulesInstalledTotal + 1 },
+      }));
+    },
+    [updateSave]
+  );
+
+  const handleFinishRun = (
+    summary: RunSummary,
+    delta: { minesCleared: number; turretsDisabled: number; beaconsDocked: number; installedModules: string[] }
+  ) => {
+    let nextTotalDives = save.stats.totalDives + 1;
+    updateSave((prev) => {
+      nextTotalDives = prev.stats.totalDives + 1;
+      const newMaxDepth = Math.max(prev.stats.maxDepthM, summary.maxDepthM);
+      let newCheckpoint = prev.winchCheckpointDepthM;
+      for (const cp of WINCH_CHECKPOINTS) {
+        if (newMaxDepth >= cp) newCheckpoint = Math.max(newCheckpoint, cp);
+      }
+      const nextAscUnlocked =
+        summary.extracted && summary.maxDepthM >= 300 && summary.ascension >= prev.stats.ascensionUnlocked
+          ? Math.min(15, prev.stats.ascensionUnlocked + 1)
+          : prev.stats.ascensionUnlocked;
+
+      return {
+        ...prev,
+        credits: prev.credits + summary.creditsBanked,
+        scrapAlloy: prev.scrapAlloy + summary.scrapGained,
+        winchCheckpointDepthM: newCheckpoint,
+        dailySeedPlayedDate: summary.mode === 'daily' ? today : prev.dailySeedPlayedDate,
+        stats: {
+          ...prev.stats,
+          totalDives: nextTotalDives,
+          successfulExtractions: prev.stats.successfulExtractions + (summary.extracted ? 1 : 0),
+          maxDepthM: newMaxDepth,
+          totalOreMined: prev.stats.totalOreMined + summary.oresMined,
+          totalCreditsEarned: prev.stats.totalCreditsEarned + summary.creditsBanked,
+          bossesDefeated: prev.stats.bossesDefeated + summary.bossesDestroyed,
+          minesCleared: prev.stats.minesCleared + delta.minesCleared,
+          turretsDisabled: prev.stats.turretsDisabled + delta.turretsDisabled,
+          beaconsDocked: prev.stats.beaconsDocked + delta.beaconsDocked,
+          ascensionUnlocked: nextAscUnlocked,
+          dailyBestScore: summary.dailyScore
+            ? Math.max(prev.stats.dailyBestScore, summary.dailyScore)
+            : prev.stats.dailyBestScore,
+          endlessBestDepthM:
+            summary.mode === 'endless'
+              ? Math.max(prev.stats.endlessBestDepthM, summary.maxDepthM)
+              : prev.stats.endlessBestDepthM,
+        },
+      };
+    });
+
+    setLastSummary(summary);
+    setScreen('barge');
+    void f7Bridge.setBannerVisible(true);
+    void f7Bridge.showInterstitialIfReady(nextTotalDives);
+  };
+
+  const handleClaimOffline = (mult: 1 | 2) => {
+    if (!offlineReward) return;
+    const credits = offlineReward.credits * mult;
+    const scrap = offlineReward.scrap * mult;
+    updateSave((p) => ({
+      ...p,
+      credits: p.credits + credits,
+      scrapAlloy: p.scrapAlloy + scrap,
+      stats: { ...p.stats, totalCreditsEarned: p.stats.totalCreditsEarned + credits },
+    }));
+    setOfflineReward(null);
+  };
+
+  const handleClaimDaily = (mult: 1 | 2) => {
+    if (!canClaimDaily) return;
+    const r = DAILY_REWARDS[save.dailyRewardDay % 7];
+    const credits = r.credits * mult;
+    const scrap = r.scrap * mult;
+    updateSave((p) => ({
+      ...p,
+      credits: p.credits + credits,
+      scrapAlloy: p.scrapAlloy + scrap,
+      dailyRewardDay: (p.dailyRewardDay + 1) % 7,
+      lastDailyClaimDate: today,
+      stats: { ...p.stats, totalCreditsEarned: p.stats.totalCreditsEarned + credits },
+    }));
+    setShowDaily(false);
+  };
+
+  const hullName = (HULL_MAP[save.selectedHull] ?? HULL_MAP.hull_scout).name;
+
+  return (
+    <div className="app-shell">
+      {screen === 'splash' && <DualSplashScreen onComplete={handleSplashComplete} />}
+
+      {screen === 'intro' && (
+        <CinematicIntro sfxEnabled={save.settings.sfxEnabled} onComplete={handleIntroComplete} />
+      )}
+
+      {screen === 'barge' && (
+        <BargeDrydock
+          save={save}
+          canClaimDaily={canClaimDaily}
+          bannerVisible={bannerVisible}
+          onLaunchDive={handleLaunchDive}
+          onUpdateSave={updateSave}
+          onOpenDaily={() => setShowDaily(true)}
+          onReplayOnboarding={() => setShowOnboarding(true)}
+          onReplayCinematic={() => {
+            void f7Bridge.setBannerVisible(false);
+            setScreen('intro');
+          }}
+        />
+      )}
+
+      {screen === 'dive' && (
+        <DiveScreen
+          save={save}
+          mode={activeDive.mode}
+          startDepthM={activeDive.startDepthM}
+          onDiscoverOre={handleDiscoverOre}
+          onBossDefeated={handleBossDefeated}
+          onModuleInstalled={handleModuleInstalled}
+          onFinishRun={handleFinishRun}
+        />
+      )}
+
+      {showOnboarding && screen === 'barge' && (
+        <OnboardingModal
+          onFinish={() => {
+            setShowOnboarding(false);
+            updateSave((p) => ({ ...p, onboardingComplete: true }));
+          }}
+        />
+      )}
+
+      {offlineReward && screen === 'barge' && !showOnboarding && (
+        <OfflineRewardModal reward={offlineReward} onClaim={handleClaimOffline} />
+      )}
+
+      {showDaily && screen === 'barge' && (
+        <DailyRewardsModal
+          save={save}
+          canClaimToday={canClaimDaily}
+          onClaim={handleClaimDaily}
+          onClose={() => setShowDaily(false)}
+        />
+      )}
+
+      {lastSummary && screen === 'barge' && (
+        <RunSummaryModal
+          summary={lastSummary}
+          hullName={hullName}
+          onReturnBarge={() => setLastSummary(null)}
+          onDiveAgain={() => handleLaunchDive(activeDive.mode, activeDive.startDepthM)}
+        />
+      )}
+    </div>
+  );
+};

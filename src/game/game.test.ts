@@ -1,0 +1,99 @@
+import { describe, expect, it } from 'vitest';
+import { hashSeedString, TrenchWorldGenerator, type WorldEntity } from '../engine/worldGen';
+import { MODULE_CATALOG } from './catalog';
+import { computeOfflineReward, createDefaultSave } from './saveSystem';
+import { computeActiveSynergies, SYNERGY_LIST } from './synergies';
+import { ACHIEVEMENTS, ATLAS_META, HULLS, ORES, STRATA } from './worldData';
+
+describe('Abyssal Rig Catalog, Synergies & Compliance', () => {
+  it('contains exactly 210 unique modules and relics matching all 7 category quotas', () => {
+    expect(MODULE_CATALOG.length).toBe(210);
+    const counts = MODULE_CATALOG.reduce<Record<string, number>>((acc, m) => {
+      acc[m.category] = (acc[m.category] ?? 0) + 1;
+      return acc;
+    }, {});
+    expect(counts).toEqual({
+      drills: 32,
+      hulls: 30,
+      thrusters: 26,
+      optics: 28,
+      weapons: 38,
+      drones: 24,
+      relics: 32,
+    });
+
+    const ids = new Set(MODULE_CATALOG.map((m) => m.id));
+    const names = new Set(MODULE_CATALOG.map((m) => m.name));
+    expect(ids.size).toBe(210);
+    expect(names.size).toBe(210);
+
+    for (const m of MODULE_CATALOG) {
+      const meta = ATLAS_META[m.category];
+      expect(m.atlasIndex).toBeGreaterThanOrEqual(0);
+      expect(m.atlasIndex).toBeLessThan(meta.cols * meta.rows);
+    }
+  });
+
+  it('passes strict Salaf thematic compliance across all titles and descriptions', () => {
+    const banned = /\b(fish|shark|whale|octopus|squid|kraken|leviathan|poseidon|neptune|triton|siren|calypso|magic|spell|curse|idol|casino|gacha|lootbox|gamble|bgm|music|piano|guitar|violin|drum|skull|skeleton|demon|monster)\b/i;
+    for (const m of MODULE_CATALOG) {
+      expect(m.name).not.toMatch(banned);
+      expect(m.description).not.toMatch(banned);
+    }
+    for (const h of HULLS) {
+      expect(h.name).not.toMatch(banned);
+      expect(h.description).not.toMatch(banned);
+    }
+    for (const s of STRATA) {
+      expect(s.name).not.toMatch(banned);
+      expect(s.bossName).not.toMatch(banned);
+      expect(s.description).not.toMatch(banned);
+    }
+    for (const o of ORES) {
+      expect(o.name).not.toMatch(banned);
+      expect(o.notes).not.toMatch(banned);
+    }
+    for (const a of ACHIEVEMENTS) {
+      expect(a.title).not.toMatch(banned);
+      expect(a.description).not.toMatch(banned);
+    }
+  });
+
+  it('computes 7 deep synergies accurately across 2/4/6 piece thresholds', () => {
+    expect(SYNERGY_LIST.length).toBe(7);
+    const heavyDrills = MODULE_CATALOG.filter((m) => m.tags.includes('Heavy-Drill')).slice(0, 6);
+    const syn = computeActiveSynergies(heavyDrills);
+    const hd = syn.find((s) => s.tag === 'Heavy-Drill');
+    expect(hd).toBeDefined();
+    expect(hd!.count).toBeGreaterThanOrEqual(6);
+    expect(hd!.tier).toBe(3);
+  });
+
+  it('generates deterministic Daily Trench Seed worlds with beacons and stratum bosses', () => {
+    const seed = hashSeedString('abyssal_daily_2026-12-25');
+    const g1 = new TrenchWorldGenerator(seed, 'daily', 1);
+    const g2 = new TrenchWorldGenerator(seed, 'daily', 1);
+    const e1: WorldEntity[] = [];
+    const e2: WorldEntity[] = [];
+
+    for (let y = 0; y <= 12000; y += 400) {
+      g1.ensureChunksAround(y, e1);
+      g2.ensureChunksAround(y, e2);
+    }
+    expect(e1.length).toBe(e2.length);
+    expect(e1[10].x).toBeCloseTo(e2[10].x, 5);
+    expect(e1.filter((e) => e.kind === 'docking_beacon').length).toBeGreaterThanOrEqual(5);
+    expect(e1.filter((e) => e.kind === 'boss').length).toBe(5);
+  });
+
+  it('enforces Light Mode default and capped offline winch rewards', () => {
+    const def = createDefaultSave();
+    expect(def.settings.theme).toBe('light');
+    expect(def.unlockedHulls).toContain('hull_scout');
+    expect(computeOfflineReward(def, def.lastSavedTimestamp + 60_000)).toBeNull();
+    const reward = computeOfflineReward(def, def.lastSavedTimestamp + 24 * 3600_000);
+    expect(reward).not.toBeNull();
+    expect(reward!.cappedHours).toBe(12);
+    expect(reward!.credits).toBeGreaterThan(0);
+  });
+});
