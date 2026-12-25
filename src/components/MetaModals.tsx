@@ -1,10 +1,11 @@
 import React, { useState } from 'react';
 import { foleyAudio } from '../audio/foleyAudio';
+import { MODULE_MAP } from '../game/catalog';
 import type { OfflineWinchReward } from '../game/saveSystem';
 import type { RunSummary, SaveDataV1 } from '../game/types';
 import { DAILY_REWARDS } from '../game/worldData';
 import { f7Bridge } from '../native/f7Bridge';
-import { AnimatedNumber, GuiIcon, type GuiIconName } from './MarineInstruments';
+import { AnimatedNumber, GuiIcon, type GuiIconName, ModuleAtlasIcon } from './MarineInstruments';
 
 interface OnboardingModalProps {
   onFinish: () => void;
@@ -324,6 +325,26 @@ export const RunSummaryModal: React.FC<RunSummaryModalProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Run Build Loadout Icon Strip + Replayable Trench Seed */}
+        {(summary.installedModuleIds && summary.installedModuleIds.length > 0 || summary.seedCode) && (
+          <div style={{ marginBottom: 12 }}>
+            {summary.seedCode && (
+              <div style={{ fontSize: 11, fontFamily: 'var(--font-mono)', fontWeight: 800, color: 'var(--text-teal)', marginBottom: 6 }}>
+                TRENCH SEED: {summary.seedCode}
+              </div>
+            )}
+            {summary.installedModuleIds && summary.installedModuleIds.length > 0 && (
+              <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
+                {summary.installedModuleIds.slice(0, 8).map((id) => {
+                  const mod = MODULE_MAP[id];
+                  if (!mod) return null;
+                  return <ModuleAtlasIcon key={id} category={mod.category} atlasIndex={mod.atlasIndex} size={34} rarity={mod.rarity} />;
+                })}
+              </div>
+            )}
+          </div>
+        )}
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>

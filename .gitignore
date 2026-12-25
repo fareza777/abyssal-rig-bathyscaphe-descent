@@ -1,4 +1,9 @@
 node_modules/
+promo_studio/node_modules/
+promo_studio/public/
+store_assets/video/
+store_assets/app_icon_1024.png
+store_assets/hero_sub_popout.png
 dist/
 release/
 assets_raw/

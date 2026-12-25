@@ -16,6 +16,8 @@ interface DiveScreenProps {
   save: SaveDataV1;
   mode: DiveMode;
   startDepthM: number;
+  customSeedCode?: string;
+  pauseSignal?: number;
   onDiscoverOre: (oreId: OreId) => void;
   onBossDefeated: (bossId: string) => void;
   onModuleInstalled: (moduleId: string) => void;
@@ -68,6 +70,8 @@ const INITIAL_HUD: HudTelemetry = {
   crushOverclock: false,
   capsuleAvailable: false,
   stratumMechanic: 'CROSS-CURRENT DRIFT',
+  drillHeatRatio: 0,
+  hoisting: false,
   gauntletWave: null,
   warningText: null,
   emergencySealUsed: false,
@@ -78,6 +82,8 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
   save,
   mode,
   startDepthM,
+  customSeedCode,
+  pauseSignal = 0,
   onDiscoverOre,
   onBossDefeated,
   onModuleInstalled,
@@ -110,18 +116,27 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
     void f7Bridge.setBannerVisible(false);
 
     if (!bgRef.current || !glRef.current || !fxRef.current || !hostRef.current) return;
-    const engine = new DiveEngine(bgRef.current, glRef.current, fxRef.current, save, mode, startDepthM, {
-      onHudUpdate: (h) => setHud(h),
-      onBeaconOpen: (st) => setBeaconState(st),
-      onRelayOpen: (st) => setRelayState(st),
-      onEmergencyOffer: (reason) => setEmergencyReason(reason),
-      onRunEnd: (summary) => {
-        onFinishRun(summary, engine.getRunStatsDelta());
+    const engine = new DiveEngine(
+      bgRef.current,
+      glRef.current,
+      fxRef.current,
+      save,
+      mode,
+      startDepthM,
+      {
+        onHudUpdate: (h) => setHud(h),
+        onBeaconOpen: (st) => setBeaconState(st),
+        onRelayOpen: (st) => setRelayState(st),
+        onEmergencyOffer: (reason) => setEmergencyReason(reason),
+        onRunEnd: (summary) => {
+          onFinishRun(summary, engine.getRunStatsDelta());
+        },
+        onDiscoverOre,
+        onDiscoverModule: onModuleInstalled,
+        onBossDefeated,
       },
-      onDiscoverOre,
-      onDiscoverModule: onModuleInstalled,
-      onBossDefeated,
-    });
+      customSeedCode
+    );
     engineRef.current = engine;
 
     const handleResize = () => {
@@ -140,6 +155,15 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
       foleyAudio.setAmbientMode('surface');
     };
   }, []);
+
+  // Android Hardware Back Button triggers safe in-dive pause
+  useEffect(() => {
+    if (pauseSignal > 0 && !paused && !beaconState && !relayState && !emergencyReason) {
+      setPaused(true);
+      engineRef.current?.setHoldingFire(false);
+      engineRef.current?.setPaused(true);
+    }
+  }, [pauseSignal]);
 
   const handleViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     foleyAudio.unlock();
@@ -623,11 +647,12 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
         </div>
       )}
 
-      {/* FLOATING DYNAMIC THUMB-THRUSTER BASE (centers at touch point when dragging, rests bottom-left when idle!) */}
+      {/* FLOATING DYNAMIC THUMB-THRUSTER BASE (supports Left-Handed flip!) */}
       <div
         style={{
           position: 'absolute',
-          left: joyState.active && joyState.anchorX !== null ? joyState.anchorX - 56 : 12,
+          left: joyState.active && joyState.anchorX !== null ? joyState.anchorX - 56 : save.settings.leftHanded ? undefined : 12,
+          right: !joyState.active && save.settings.leftHanded ? 12 : undefined,
           top: joyState.active && joyState.anchorY !== null ? joyState.anchorY - 56 : undefined,
           bottom: joyState.active && joyState.anchorY !== null ? undefined : 'calc(14px + var(--safe-bottom))',
           width: 112,
@@ -669,11 +694,12 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
         />
       </div>
 
-      {/* BOTTOM-RIGHT 3 CUSTOM 3D ICON TRIGGERS */}
+      {/* 3 CUSTOM 3D ICON TRIGGERS (flips to bottom-left when Left-Handed Mode is ON!) */}
       <div
         style={{
           position: 'absolute',
-          right: 12,
+          right: save.settings.leftHanded ? undefined : 12,
+          left: save.settings.leftHanded ? 12 : undefined,
           bottom: 'calc(14px + var(--safe-bottom))',
           display: 'flex',
           alignItems: 'flex-end',
@@ -827,11 +853,33 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 12 }}>
-              {!beaconState.bonusChoiceUsed && (
-                <button type="button" className="brass-btn brass-btn-teal" disabled={adBusy} onClick={handleBonusBlueprintAd}>
-                  {adBusy ? 'VERIFYING...' : '+1 BONUS MODULE CHOICE (AD)'}
-                </button>
-              )}
+              <div style={{ display: 'grid', gridTemplateColumns: !beaconState.bonusChoiceUsed && !beaconState.rerollUsed ? '1fr 1fr' : '1fr', gap: 8 }}>
+                {!beaconState.rerollUsed && (
+                  <button
+                    type="button"
+                    className="brass-btn brass-btn-secondary"
+                    style={{ fontSize: 11.5, padding: '9px 6px' }}
+                    disabled={hud.runCredits < 40}
+                    onClick={() => {
+                      const next = engineRef.current?.rerollBeaconChoices(beaconState);
+                      if (next) setBeaconState(next);
+                    }}
+                  >
+                    REROLL (40 CR)
+                  </button>
+                )}
+                {!beaconState.bonusChoiceUsed && (
+                  <button
+                    type="button"
+                    className="brass-btn brass-btn-teal"
+                    style={{ fontSize: 11.5, padding: '9px 6px' }}
+                    disabled={adBusy}
+                    onClick={handleBonusBlueprintAd}
+                  >
+                    {adBusy ? 'WAIT...' : '+1 CHOICE (AD)'}
+                  </button>
+                )}
+              </div>
               <div style={{ display: 'grid', gridTemplateColumns: beaconState.isGauntletIntermission ? '1fr' : '1fr 1fr', gap: 8 }}>
                 <button
                   type="button"

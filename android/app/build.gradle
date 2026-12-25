@@ -42,8 +42,8 @@ android {
 
     buildTypes {
         release {
-            minifyEnabled false
-            shrinkResources false
+            minifyEnabled true
+            shrinkResources true
             if (hasReleaseKeystore) {
                 signingConfig signingConfigs.release
             }

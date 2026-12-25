@@ -145,6 +145,8 @@ export interface GameSettings {
   hapticsEnabled: boolean;
   controlStyle: 'joystick' | 'follow';
   fpsMode?: '60' | '30';
+  autoFire?: boolean;
+  leftHanded?: boolean;
 }
 
 export interface AchievementDef {
@@ -210,6 +212,7 @@ export interface SaveDataV1 {
   hullMastery: Partial<Record<HullId, number>>; // 0..5 mastery stars per hull
   selectedLivery: HullLiveryId;
   campaignClaimedActs: number[];
+  starterLoadout: string[]; // 1-2 pinned permanent starter modules from discovered Tech Log!
   settings: GameSettings;
   stats: PlayerStats;
   permanentUpgrades: {
@@ -272,6 +275,8 @@ export interface HudTelemetry {
   crushOverclock: boolean;
   capsuleAvailable: boolean;
   stratumMechanic: string;
+  drillHeatRatio: number;
+  hoisting: boolean;
   gauntletWave: { current: number; total: number } | null;
   warningText: string | null;
   emergencySealUsed: boolean;
@@ -289,6 +294,8 @@ export interface RunSummary {
   scrapGained: number;
   bossesDestroyed: number;
   modulesUsed: number;
+  installedModuleIds?: string[];
+  seedCode?: string;
   durationSec: number;
   dailyScore?: number;
 }

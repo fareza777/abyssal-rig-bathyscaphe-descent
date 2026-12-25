@@ -37,6 +37,7 @@ export function createDefaultSave(): SaveDataV1 {
     hullMastery: {},
     selectedLivery: 'survey_yellow',
     campaignClaimedActs: [],
+    starterLoadout: [],
     settings: {
       theme: 'light', // F7 Developer Standard: Light Mode Default!
       sfxEnabled: true,
@@ -44,6 +45,8 @@ export function createDefaultSave(): SaveDataV1 {
       hapticsEnabled: true,
       controlStyle: 'joystick',
       fpsMode: '60',
+      autoFire: false,
+      leftHanded: false,
     },
     stats: {
       totalDives: 0,
@@ -93,6 +96,7 @@ function mergeWithDefaults(raw: Partial<SaveDataV1> | null | undefined): SaveDat
     hullMastery: raw.hullMastery && typeof raw.hullMastery === 'object' ? raw.hullMastery : {},
     selectedLivery: raw.selectedLivery ?? 'survey_yellow',
     campaignClaimedActs: Array.isArray(raw.campaignClaimedActs) ? raw.campaignClaimedActs : [],
+    starterLoadout: Array.isArray(raw.starterLoadout) ? raw.starterLoadout.slice(0, 2) : [],
     settings: { ...def.settings, ...(raw.settings ?? {}) },
     stats: { ...def.stats, ...(raw.stats ?? {}) },
     permanentUpgrades: { ...def.permanentUpgrades, ...(raw.permanentUpgrades ?? {}) },
@@ -170,4 +174,29 @@ export function computeOfflineReward(save: SaveDataV1, nowMs = Date.now()): Offl
     scrap,
     cappedHours: Math.round((clampedMin / 60) * 10) / 10,
   };
+}
+
+/** Portable Base64 offline Save Transfer Export (zero cloud server required!) */
+export function exportSaveCode(save: SaveDataV1): string {
+  const json = JSON.stringify(save);
+  const bytes = new TextEncoder().encode(json);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return `ABR1:${btoa(bin)}`;
+}
+
+/** Validates & imports a portable Save Transfer Code safely */
+export function importSaveCode(code: string): SaveDataV1 | null {
+  try {
+    const trimmed = code.trim();
+    if (!trimmed.startsWith('ABR1:')) return null;
+    const bin = atob(trimmed.slice(5));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as Partial<SaveDataV1>;
+    if (!parsed || parsed.version !== 1) return null;
+    return mergeWithDefaults(parsed);
+  } catch {
+    return null;
+  }
 }

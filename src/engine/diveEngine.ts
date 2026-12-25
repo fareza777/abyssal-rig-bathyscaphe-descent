@@ -1,4 +1,5 @@
 import { foleyAudio } from '../audio/foleyAudio';
+import { type AscensionProfile, getAscensionProfile } from '../game/ascension';
 import { LIVERY_MAP } from '../game/campaign';
 import { MODULE_CATALOG, MODULE_MAP } from '../game/catalog';
 import { computeResearchRank } from '../game/economy';
@@ -108,6 +109,7 @@ export interface BeaconChoiceState {
   bankedCredits: number;
   choices: BeaconDraftChoice[];
   bonusChoiceUsed: boolean;
+  rerollUsed?: boolean;
   isGauntletIntermission?: boolean;
   gauntletNextWave?: number;
 }
@@ -219,9 +221,14 @@ export class DiveEngine {
   private callbacks: DiveCallbacks;
   private worldGen: TrenchWorldGenerator;
   private hullTintRgb: [number, number, number];
+  private ascProfile: AscensionProfile;
+  private seedCode: string;
 
-  // Splashdown & Gauntlet State
+  // Splashdown, Hoist Extraction & Gauntlet State
   private splashdownTimer = 0;
+  private hoistingTimer = 0;
+  private pendingHoistReason = '';
+  private drillHeat = 0;
   private gauntletWaveIdx = 0;
   private gauntletWavePending = false;
 
@@ -344,7 +351,8 @@ export class DiveEngine {
     save: SaveDataV1,
     mode: DiveMode,
     startDepthM: number,
-    callbacks: DiveCallbacks
+    callbacks: DiveCallbacks,
+    customSeedCode?: string
   ) {
     this.save = save;
     this.mode = mode;
@@ -353,6 +361,7 @@ export class DiveEngine {
     this.renderer = new WebGL2NormalRenderer(glCanvas);
     this.fxCtx = fxCanvas.getContext('2d')!;
     this.hullTintRgb = (LIVERY_MAP[save.selectedLivery] ?? LIVERY_MAP.survey_yellow).tintRgb;
+    this.ascProfile = getAscensionProfile(save.selectedAscension);
 
     this.bargeImg.src =
       save.settings.theme === 'dark' ? './assets/art/barge_vessel_night.webp' : './assets/art/barge_vessel_day.webp';
@@ -436,13 +445,26 @@ export class DiveEngine {
     }
 
     const today = new Date().toISOString().slice(0, 10);
-    const seed =
-      mode === 'daily'
-        ? hashSeedString(`abyssal_daily_${today}`)
+    const cleanSeed = customSeedCode?.trim().toUpperCase();
+    this.seedCode =
+      cleanSeed && cleanSeed.length >= 2
+        ? cleanSeed
+        : mode === 'daily'
+        ? `DAILY-${today}`
         : mode === 'gauntlet'
-        ? hashSeedString(`abyssal_gauntlet_${Date.now()}`)
-        : hashSeedString(`abyssal_run_${Date.now()}_${Math.random()}`);
+        ? `GAUNT-${(Date.now() % 9000 + 1000).toString(36).toUpperCase()}`
+        : `TRENCH-${Math.floor(1000 + Math.random() * 8999)}`;
+    const seed = hashSeedString(this.seedCode);
     this.worldGen = new TrenchWorldGenerator(seed, mode, save.selectedAscension);
+
+    // Pre-equip permanent Drydock Starter Module Loadout slots (1 slot base, 2 at Research Rank 8+)
+    const maxSlots = computeResearchRank(save).rank >= 8 ? 2 : 1;
+    for (const modId of (save.starterLoadout ?? []).slice(0, maxSlots)) {
+      if (MODULE_MAP[modId]) {
+        this.moduleTiers.set(modId, 1);
+        this.installedIds.push(modId);
+      }
+    }
 
     this.recomputeStats(true);
 
@@ -1066,7 +1088,40 @@ export class DiveEngine {
     this.accumulator = 0;
   }
 
+  /** Spend 40 CR in-run to Reroll Docking Beacon draft choices once */
+  public rerollBeaconChoices(state: BeaconChoiceState): BeaconChoiceState | null {
+    if (state.rerollUsed || this.runCredits < 40) return null;
+    this.runCredits -= 40;
+    foleyAudio.playRatchetTick();
+    const fresh = this.rollModuleChoices(
+      Math.min(5, getStratumForDepth(state.depthM).index + 1),
+      state.choices.length,
+      state.choices.map((c) => c.module.id)
+    );
+    return {
+      ...state,
+      choices: fresh.length > 0 ? fresh : state.choices,
+      rerollUsed: true,
+    };
+  }
+
   public extractNow(reason = 'Clean Winch Extraction'): void {
+    // Play crisp 0.95s Animated Winch Hoist sequence when extracting cleanly in-dive!
+    if (this.hoistingTimer <= 0 && this.running && !reason.includes('Gauntlet')) {
+      this.hoistingTimer = 0.95;
+      this.pendingHoistReason = reason;
+      this.paused = false;
+      this.holdingFire = false;
+      this.invulnTimer = 2.0;
+      foleyAudio.playDockLatch();
+      foleyAudio.playVoiceCallout('vo_extract', 3000);
+      this.spawnParticle('text', this.px, this.py - 40, 0, -42, 15, 1.0, '#72FAFF', 'WINCH CABLE LOCKED · HOISTING!');
+      return;
+    }
+    this.finishExtractImmediately(reason);
+  }
+
+  private finishExtractImmediately(reason: string): void {
     this.running = false;
     cancelAnimationFrame(this.rafId);
     foleyAudio.playVoiceCallout('vo_extract', 3000);
@@ -1083,6 +1138,8 @@ export class DiveEngine {
       scrapGained: scrap,
       bossesDestroyed: this.bossesDestroyed,
       modulesUsed: this.installedIds.length,
+      installedModuleIds: [...this.installedIds],
+      seedCode: this.seedCode,
       durationSec: Math.round(this.elapsedSec),
       dailyScore: this.mode === 'daily' ? Math.round(this.maxDepthM * 2 + totalCredits + this.bossesDestroyed * 600) : undefined,
     });
@@ -1119,6 +1176,8 @@ export class DiveEngine {
       scrapGained: scrap,
       bossesDestroyed: this.bossesDestroyed,
       modulesUsed: this.installedIds.length,
+      installedModuleIds: [...this.installedIds],
+      seedCode: this.seedCode,
       durationSec: Math.round(this.elapsedSec),
       dailyScore: this.mode === 'daily' ? Math.round(this.maxDepthM + recoveredCredits) : undefined,
     });
@@ -1194,6 +1253,21 @@ export class DiveEngine {
     this.playerHitFlash = Math.max(0, this.playerHitFlash - dt * 4);
     if (this.splashdownTimer > 0) this.splashdownTimer = Math.max(0, this.splashdownTimer - dt);
 
+    // Animated Winch Hoist Extraction Sequence!
+    if (this.hoistingTimer > 0) {
+      this.hoistingTimer = Math.max(0, this.hoistingTimer - dt);
+      this.pvy = -420;
+      this.py = Math.max(24, this.py + this.pvy * dt);
+      this.camY += (Math.max(0, this.py - this.viewH * 0.4) - this.camY) * Math.min(1, dt * 8);
+      if (Math.random() < dt * 35) {
+        this.spawnParticle('bubble', this.px + (Math.random() - 0.5) * 34, this.py + 22, (Math.random() - 0.5) * 40, 60, 5, 0.5, '#D2FCFF');
+      }
+      if (this.hoistingTimer <= 0) {
+        this.finishExtractImmediately(this.pendingHoistReason || 'Clean Winch Extraction');
+      }
+      return;
+    }
+
     if (this.stratumBannerTimer > 0) {
       this.stratumBannerTimer = Math.max(0, this.stratumBannerTimer - dt);
       if (this.stratumBannerTimer <= 0) this.stratumBanner = null;
@@ -1212,7 +1286,8 @@ export class DiveEngine {
       if (this.risingCapsule.y < this.camY - 90) this.risingCapsule.active = false;
     }
 
-    if (this.holdingFire && this.weaponCd <= 0 && this.splashdownTimer <= 0.2) {
+    const autoFireReady = Boolean(this.save.settings.autoFire) && this.lockedTargetId !== null;
+    if ((this.holdingFire || autoFireReady) && this.weaponCd <= 0 && this.splashdownTimer <= 0.2) {
       this.triggerDrillHarpoon();
     }
 
@@ -1245,7 +1320,7 @@ export class DiveEngine {
     const stratum = this.mode === 'gauntlet' ? STRATA[Math.min(4, this.gauntletWaveIdx)] : getStratumForDepth(depthM);
 
     const effectiveCargoRatio = (this.cargoKg / Math.max(20, this.maxCargoKg)) * (1 - this.cargoWeightMitigation);
-    const gravityPull = 20 + effectiveCargoRatio * 96;
+    const gravityPull = (20 + effectiveCargoRatio * 96) * this.ascProfile.cargoGravityMult;
     const thrustAccel = 515 * this.thrustPower * (1 - effectiveCargoRatio * 0.32);
 
     const climbingLoad = iy < -0.2 ? Math.abs(iy) * (1 + effectiveCargoRatio * 1.35) : 0;
@@ -1314,11 +1389,20 @@ export class DiveEngine {
     const pressureRatio = this.mode === 'gauntlet' ? 0.45 : depthM / Math.max(100, this.pressureRatingM);
     this.crushOverclock = pressureRatio > 1.0;
 
-    const ascO2Mult = 1 + (this.save.selectedAscension - 1) * 0.04;
+    const ascO2Mult = this.ascProfile.o2DrainMult;
     if (this.mode !== 'gauntlet' && depthM < 12) {
       this.oxygen = Math.min(this.maxOxygen, this.oxygen + 30 * dt);
     } else {
       this.oxygen = Math.max(0, this.oxygen - (this.mode === 'gauntlet' ? 0.45 : 0.95) * ascO2Mult * dt);
+    }
+
+    // Diegetic Hull Damage Visuals: <50% emits micro-leak bubbles, <25% emits thruster warning sparks!
+    const hullRatio = this.hull / Math.max(1, this.maxHull);
+    if (hullRatio < 0.50 && Math.random() < dt * (hullRatio < 0.25 ? 12 : 5)) {
+      this.spawnParticle('bubble', this.px + (Math.random() - 0.5) * 26, this.py + (Math.random() - 0.5) * 16, (Math.random() - 0.5) * 18, -55, 3.2, 0.7, '#E2FAFF');
+    }
+    if (hullRatio < 0.25 && Math.random() < dt * 8) {
+      this.spawnParticle('spark', this.px + (Math.random() - 0.5) * 22, this.py - 12, (Math.random() - 0.5) * 90, -45, 3.5, 0.28, '#FFA832');
     }
 
     if (this.hullRepairRate > 0 && this.hull < this.maxHull) {
@@ -1344,7 +1428,7 @@ export class DiveEngine {
         '#B8F8FF'
       );
     }
-    foleyAudio.updateUnderwaterTelemetry(Math.min(1, speed / 260), Math.min(1, depthM / 2500), pressureRatio);
+    foleyAudio.updateUnderwaterTelemetry(Math.min(1, speed / 260), Math.min(1, depthM / 2500), pressureRatio, stratum.index);
 
     this.worldGen.ensureChunksAround(this.py, this.entities);
 
@@ -1523,7 +1607,7 @@ export class DiveEngine {
           }
           this.mineFuse.set(e.id, nextFuse);
         } else if (dist < 74) {
-          this.mineFuse.set(e.id, 0.65);
+          this.mineFuse.set(e.id, 0.65 * this.ascProfile.mineFuseMult);
           foleyAudio.playRatchetTick();
         }
       } else if (e.kind === 'defense_turret') {
@@ -1604,7 +1688,8 @@ export class DiveEngine {
         }
         const livePods = this.entities.filter((p) => p.alive && p.kind === 'boss_hardpoint' && p.parentBossId === e.id).length;
 
-        if (bs.phase === 1 && e.hp < e.maxHp * 0.55) {
+        const overdriveThresh = this.ascProfile.level >= 14 ? 0.65 : 0.55;
+        if (bs.phase === 1 && e.hp < e.maxHp * overdriveThresh) {
           bs.phase = 2;
           bs.mode = 'spiral';
           bs.timer = 3.2;
@@ -1654,6 +1739,7 @@ export class DiveEngine {
           if (bs.timer <= 0) {
             bs.mode = 'vulnerable';
             bs.timer = 1.9;
+            foleyAudio.playThermalSteamHiss(0.75);
             this.spawnParticle('text', e.x, e.y - 44, 0, -28, 15, 1.3, '#58F6FF', 'OVERHEATED · 1.5x DMG!');
           }
         } else {
@@ -1701,7 +1787,18 @@ export class DiveEngine {
         const dTip = Math.hypot(e.x - drillTipX, e.y - drillTipY);
         if (dTip < e.radius + this.drillRadius * 0.62) {
           this.isDrilling = true;
-          this.damageEntity(e, drillDps * dt, true, false);
+          this.drillHeat = Math.min(1, this.drillHeat + dt * 0.68);
+          let tickDmg = drillDps * dt;
+          if (this.drillHeat >= 1) {
+            // Drill Resonance Shatter Burst!
+            this.drillHeat = 0;
+            tickDmg += drillDps * 0.85;
+            foleyAudio.playResonanceShatter();
+            this.screenShake = Math.max(this.screenShake, 5.5);
+            this.spawnRing(e.x, e.y, 8, 72, '#5CF8FF', true);
+            this.spawnParticle('text', e.x, e.y - 26, 0, -42, 13, 0.85, '#72FAFF', 'RESONANCE SHATTER!');
+          }
+          this.damageEntity(e, tickDmg, true, false);
           foleyAudio.playDrillTick(e.kind === 'ore' || e.kind === 'salvage_crate' || e.kind === 'cracked_wall');
           this.screenShake = Math.max(this.screenShake, 1.2);
           if (Math.random() < dt * 28) {
@@ -1720,6 +1817,10 @@ export class DiveEngine {
           this.pvy *= 0.72;
         }
       }
+    }
+
+    if (!this.isDrilling) {
+      this.drillHeat = Math.max(0, this.drillHeat - dt * 0.42);
     }
 
     // 5) Step Pooled Projectiles with Spatial Hash Grid Lookups!
@@ -1758,6 +1859,7 @@ export class DiveEngine {
       } else {
         const dPlayer = Math.hypot(this.px - pr.x, this.py - pr.y);
         if (this.shieldTimer > 0 && dPlayer < 48) {
+          foleyAudio.playShieldDeflect();
           this.spawnParticle('spark', pr.x, pr.y, -pr.vx * 0.6, -pr.vy * 0.6, 5, 0.35, '#58F6FF');
           this.spawnParticle('text', pr.x, pr.y - 12, 0, -34, 12, 0.65, '#68F6FF', 'DEFLECT!');
           pr.active = false;
@@ -1999,6 +2101,7 @@ export class DiveEngine {
       this.spawnParticle('text', e.x, e.y - 16, 0, -40, 15, 1.7, '#5CF8FF', `SECRET VAULT! +${bonusCr} CR`);
     } else if (e.kind === 'boss_hardpoint') {
       // Destroying Boss Hardpoint deals burst core damage & forces an instant 2.4s OVERHEATED VULNERABLE window!
+      foleyAudio.playHardpointBreak();
       const parent = this.entities.find((b) => b.id === e.parentBossId && b.alive);
       this.runScrap += 8;
       this.runCredits += 90 + e.stratumIndex * 35;
@@ -2444,6 +2547,31 @@ export class DiveEngine {
     drawCanyonWalls(0.32, w * 0.17, 26, pal.cliffFar, null);
     drawCanyonWalls(0.68, w * 0.10, 19, pal.cliffNear, pal.vein);
 
+    // 4a) Rich Procedural Rock Strata Striations, Steel Plate Rivets (S3) & Glowing Mineral Veins on Canyon Walls!
+    ctx.save();
+    const strataStep = 44;
+    const offsetY = -((cy * 0.68) % strataStep);
+    const curS = getStratumForDepth(depthM).index;
+    ctx.lineWidth = curS === 4 ? 2.0 : 1.3;
+    for (let y = offsetY; y < h; y += strataStep) {
+      const worldRow = Math.floor((y + cy * 0.68) / strataStep);
+      const leftW = Math.max(16, w * 0.095 + Math.sin(worldRow * 0.45) * 14);
+      const rightW = Math.max(16, w * 0.095 + Math.cos(worldRow * 0.42) * 14);
+      ctx.strokeStyle =
+        curS === 4
+          ? 'rgba(255, 118, 36, 0.24)'
+          : curS === 3
+          ? 'rgba(196, 146, 56, 0.22)'
+          : 'rgba(155, 232, 245, 0.14)';
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(leftW, y + (worldRow % 2 === 0 ? 5 : -4));
+      ctx.moveTo(w, y + 6);
+      ctx.lineTo(w - rightW, y + (worldRow % 2 === 0 ? -3 : 6));
+      ctx.stroke();
+    }
+    ctx.restore();
+
     // 4b) Stratum 1 Subtle Cross-Current Flow Ribbons
     if (this.mode !== 'gauntlet' && depthM > 20 && depthM < 300) {
       ctx.save();
@@ -2577,7 +2705,28 @@ export class DiveEngine {
     const subScrX = (this.px - cx) * sx;
     const subScrY = (this.py - cy) * sy;
 
-    // 1b) Active Hydro-Shield Bubble during Purge i-frames!
+    // 1b) Winch Extraction Steel Cable & Drill Resonance Ring
+    if (this.hoistingTimer > 0) {
+      ctx.save();
+      ctx.strokeStyle = '#E6F8FF';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(subScrX, 0);
+      ctx.lineTo(subScrX, subScrY - 26 * sy);
+      ctx.stroke();
+      ctx.restore();
+    }
+    if (this.drillHeat > 0.08) {
+      ctx.save();
+      ctx.strokeStyle = this.drillHeat > 0.72 ? '#5CF8FF' : '#FFD447';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(subScrX, subScrY, 36 * sx, -Math.PI * 0.5, -Math.PI * 0.5 + this.drillHeat * Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 1c) Active Hydro-Shield Bubble during Purge i-frames!
     if (this.shieldTimer > 0) {
       ctx.save();
       const sa = Math.min(1, this.shieldTimer * 2.2);
@@ -2793,23 +2942,44 @@ export class DiveEngine {
 
       if (e.revealedTimer > 0 && (e.kind === 'ore' || e.kind === 'salvage_crate' || e.kind === 'cracked_wall' || e.kind === 'naval_mine' || e.kind === 'defense_turret')) {
         ctx.save();
-        ctx.strokeStyle =
-          e.kind === 'cracked_wall'
-            ? '#5CF8FF'
-            : e.kind === 'ore'
-            ? 'rgba(42,248,238,0.9)'
-            : e.kind === 'salvage_crate'
-            ? 'rgba(255,222,74,0.92)'
-            : 'rgba(255,112,56,0.9)';
-        ctx.lineWidth = e.kind === 'cracked_wall' ? 3.2 : 2.2;
-        ctx.beginPath();
-        ctx.arc(ex, ey, (e.radius + 8) * sx, 0, Math.PI * 2);
-        ctx.stroke();
+        const rMark = (e.radius + 9) * sx;
+        ctx.lineWidth = e.kind === 'cracked_wall' ? 3.0 : 2.2;
         if (e.kind === 'cracked_wall') {
+          // Colorblind-safe Hexagon marker for Secret Vault!
+          ctx.strokeStyle = '#5CF8FF';
+          ctx.beginPath();
+          for (let k = 0; k < 6; k++) {
+            const a = (k * Math.PI) / 3;
+            const pxm = ex + Math.cos(a) * rMark;
+            const pym = ey + Math.sin(a) * rMark;
+            if (k === 0) ctx.moveTo(pxm, pym);
+            else ctx.lineTo(pxm, pym);
+          }
+          ctx.closePath();
+          ctx.stroke();
           ctx.font = '900 10px Consolas, monospace';
           ctx.textAlign = 'center';
           ctx.fillStyle = '#72FAFF';
           ctx.fillText('VAULT', ex, ey - e.radius * sy - 10);
+        } else if (e.kind === 'ore' || e.kind === 'salvage_crate') {
+          // Colorblind-safe Diamond marker for Geodes & Crates!
+          ctx.strokeStyle = e.kind === 'ore' ? 'rgba(42,248,238,0.92)' : 'rgba(255,222,74,0.94)';
+          ctx.beginPath();
+          ctx.moveTo(ex, ey - rMark);
+          ctx.lineTo(ex + rMark, ey);
+          ctx.lineTo(ex, ey + rMark);
+          ctx.lineTo(ex - rMark, ey);
+          ctx.closePath();
+          ctx.stroke();
+        } else {
+          // Colorblind-safe Warning Triangle for Mines & Turrets!
+          ctx.strokeStyle = 'rgba(255,112,56,0.95)';
+          ctx.beginPath();
+          ctx.moveTo(ex, ey - rMark);
+          ctx.lineTo(ex + rMark * 0.92, ey + rMark * 0.78);
+          ctx.lineTo(ex - rMark * 0.92, ey + rMark * 0.78);
+          ctx.closePath();
+          ctx.stroke();
         }
         ctx.restore();
       }
@@ -3080,6 +3250,8 @@ export class DiveEngine {
       crushOverclock: this.crushOverclock,
       capsuleAvailable: !this.capsuleUsed && this.cargoValue > 0 && this.mode !== 'gauntlet',
       stratumMechanic: this.mode === 'gauntlet' ? 'BOSS RUSH ARENA' : STRATUM_MECHANIC_LABELS[stratum.index - 1] ?? '',
+      drillHeatRatio: this.drillHeat,
+      hoisting: this.hoistingTimer > 0,
       gauntletWave: this.mode === 'gauntlet' ? { current: this.gauntletWaveIdx + 1, total: 5 } : null,
       warningText,
       emergencySealUsed: this.emergencySealUsed,

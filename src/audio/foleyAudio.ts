@@ -32,6 +32,7 @@ class FoleyAudioEngine {
   private lastDrillTime = 0;
   private lastBubbleTime = 0;
   private lastCreakTime = 0;
+  private lastStratumEnvTime = 0;
   private lastVoiceTime: Record<string, number> = {};
   private activeVoiceEl: HTMLAudioElement | null = null;
 
@@ -141,7 +142,7 @@ class FoleyAudioEngine {
     }
   }
 
-  public updateUnderwaterTelemetry(speedRatio: number, depthNorm: number, pressureRatio: number): void {
+  public updateUnderwaterTelemetry(speedRatio: number, depthNorm: number, pressureRatio: number, stratumIndex = 1): void {
     if (!this.ctx || !this.ambientEnabled || !this.ambientFilter || !this.ambientGain || this.ambientMode !== 'underwater') {
       return;
     }
@@ -158,6 +159,15 @@ class FoleyAudioEngine {
     if (pressureRatio > 0.88 && now - this.lastCreakTime > 2.2) {
       this.lastCreakTime = now;
       this.playHullCreak(Math.min(1, (pressureRatio - 0.82) * 2.4));
+    }
+    // Stratum-adaptive environmental foley accents (zero music!)
+    if (now - this.lastStratumEnvTime > 4.6) {
+      this.lastStratumEnvTime = now;
+      if (stratumIndex === 3 && Math.random() < 0.65) {
+        this.playHullCreak(0.45); // Distant sunken freighter bulkhead groan
+      } else if (stratumIndex === 4 && Math.random() < 0.7) {
+        this.playThermalSteamHiss(0.38); // Deep hydrothermal fissure hiss
+      }
     }
   }
 
@@ -502,6 +512,65 @@ class FoleyAudioEngine {
       g.connect(this.ctx.destination);
       src.start(now + d, 0, 0.085);
     }
+  }
+
+  /** Crisp high-pressure hydro-shield projectile deflection ping (non-musical resonant burst) */
+  public playShieldDeflect(): void {
+    if (!this.sfxEnabled) return;
+    this.unlock();
+    if (!this.ctx || !this.noiseBuf) return;
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuf;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(2600, now);
+    bp.frequency.exponentialRampToValueAtTime(920, now + 0.12);
+    bp.Q.value = 10;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.24, now);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(this.ctx.destination);
+    src.start(now, 0, 0.15);
+  }
+
+  /** Heavy metallic shear & decompression vent when crushing a Boss Hardpoint Pod */
+  public playHardpointBreak(): void {
+    if (!this.sfxEnabled) return;
+    this.playImpactExplosion(true);
+    this.playThermalSteamHiss(0.75);
+  }
+
+  /** Filtered white-noise hydrothermal / boss overheat steam vent hiss */
+  public playThermalSteamHiss(intensity = 0.6): void {
+    if (!this.sfxEnabled) return;
+    this.unlock();
+    if (!this.ctx || !this.noiseBuf) return;
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.noiseBuf;
+    const hp = this.ctx.createBiquadFilter();
+    hp.type = 'bandpass';
+    hp.frequency.setValueAtTime(1650, now);
+    hp.frequency.exponentialRampToValueAtTime(620, now + 0.55);
+    hp.Q.value = 1.6;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.18 * intensity, now + 0.05);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.58);
+    src.connect(hp);
+    hp.connect(g);
+    g.connect(this.ctx.destination);
+    src.start(now, Math.random() * 0.5, 0.6);
+  }
+
+  /** Drill Resonance Shatter hydraulic impact burst */
+  public playResonanceShatter(): void {
+    if (!this.sfxEnabled) return;
+    this.playGeodeShatter();
+    this.playImpactExplosion(false);
   }
 }
 

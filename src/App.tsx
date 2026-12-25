@@ -1,3 +1,4 @@
+import { App as CapacitorApp } from '@capacitor/app';
 import React, { useCallback, useEffect, useState } from 'react';
 import { foleyAudio } from './audio/foleyAudio';
 import { BargeDrydock } from './components/BargeDrydock';
@@ -15,10 +16,11 @@ import { f7Bridge } from './native/f7Bridge';
 export const App: React.FC = () => {
   const [save, setSave] = useState<SaveDataV1>(() => loadSave());
   const [screen, setScreen] = useState<'splash' | 'intro' | 'barge' | 'dive'>('splash');
-  const [activeDive, setActiveDive] = useState<{ mode: DiveMode; startDepthM: number }>({
+  const [activeDive, setActiveDive] = useState<{ mode: DiveMode; startDepthM: number; customSeed?: string }>({
     mode: 'expedition',
     startDepthM: 0,
   });
+  const [divePauseSignal, setDivePauseSignal] = useState(0);
 
   const [bannerVisible, setBannerVisible] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
@@ -63,11 +65,26 @@ export const App: React.FC = () => {
       }
     };
     document.addEventListener('visibilitychange', onVis);
+    // Android Hardware Back Button: pauses active dive or dismisses modals safely!
+    const backListener = CapacitorApp.addListener('backButton', () => {
+      if (screen === 'dive') {
+        setDivePauseSignal((n) => n + 1);
+      } else if (lastSummary) {
+        setLastSummary(null);
+      } else if (showDaily) {
+        setShowDaily(false);
+      } else if (showOfflineModal) {
+        setShowOfflineModal(false);
+      } else if (showOnboarding) {
+        setShowOnboarding(false);
+      }
+    });
     return () => {
       unsub();
       document.removeEventListener('visibilitychange', onVis);
+      void backListener.then((h) => h.remove());
     };
-  }, [screen, updateSave]);
+  }, [screen, updateSave, lastSummary, showDaily, showOfflineModal, showOnboarding]);
 
   const today = getTodayDateStr();
   const canClaimDaily = save.lastDailyClaimDate !== today;
@@ -95,9 +112,9 @@ export const App: React.FC = () => {
     enterBarge();
   };
 
-  const handleLaunchDive = (mode: DiveMode, startDepthM: number) => {
+  const handleLaunchDive = (mode: DiveMode, startDepthM: number, customSeed?: string) => {
     setLastSummary(null);
-    setActiveDive({ mode, startDepthM });
+    setActiveDive({ mode, startDepthM, customSeed });
     setScreen('dive');
   };
 
@@ -315,6 +332,8 @@ export const App: React.FC = () => {
           save={save}
           mode={activeDive.mode}
           startDepthM={activeDive.startDepthM}
+          customSeedCode={activeDive.customSeed}
+          pauseSignal={divePauseSignal}
           onDiscoverOre={handleDiscoverOre}
           onBossDefeated={handleBossDefeated}
           onModuleInstalled={handleModuleInstalled}

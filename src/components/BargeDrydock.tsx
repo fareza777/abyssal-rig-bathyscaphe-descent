@@ -1,9 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import { foleyAudio } from '../audio/foleyAudio';
+import { getAscensionProfile } from '../game/ascension';
 import { CAMPAIGN_ACTS, HULL_LIVERIES, isCampaignActComplete, LIVERY_MAP } from '../game/campaign';
-import { CATEGORY_LABELS, MODULE_CATALOG } from '../game/catalog';
+import { CATEGORY_LABELS, MODULE_CATALOG, MODULE_MAP } from '../game/catalog';
 import { computeResearchRank, getUpgradeCost, REFINERY_RATES } from '../game/economy';
-import type { OfflineWinchReward } from '../game/saveSystem';
+import { exportSaveCode, importSaveCode, type OfflineWinchReward } from '../game/saveSystem';
 import { SYNERGY_LIST, SYNERGY_MAP } from '../game/synergies';
 import type { DiveMode, HullId, HullLiveryId, ModuleCategory, ModuleDef, SaveDataV1 } from '../game/types';
 import { ACHIEVEMENTS, HULL_MAP, HULLS, ORES, STRATA, WINCH_CHECKPOINTS } from '../game/worldData';
@@ -25,7 +26,7 @@ interface BargeDrydockProps {
   canClaimDaily: boolean;
   offlineReward: OfflineWinchReward | null;
   bannerVisible: boolean;
-  onLaunchDive: (mode: DiveMode, startDepthM: number) => void;
+  onLaunchDive: (mode: DiveMode, startDepthM: number, customSeed?: string) => void;
   onUpdateSave: (updater: (prev: SaveDataV1) => SaveDataV1) => void;
   onClaimContract: (contractId: string) => void;
   onClaimCampaignAct: (actNumber: number) => void;
@@ -95,6 +96,10 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
   const [showContracts, setShowContracts] = useState(false);
   const [showCampaign, setShowCampaign] = useState(false);
   const [liveryHint, setLiveryHint] = useState<string | null>(null);
+  const [showLoadoutPicker, setShowLoadoutPicker] = useState(false);
+  const [customSeedInput, setCustomSeedInput] = useState('');
+  const [transferText, setTransferText] = useState('');
+  const [transferMsg, setTransferMsg] = useState<string | null>(null);
 
   // Drydock 5-Hull Carousel index
   const [hullCarouselIdx, setHullCarouselIdx] = useState<number>(() =>
@@ -133,6 +138,22 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
     [save]
   );
   const activeLivery = LIVERY_MAP[save.selectedLivery] ?? LIVERY_MAP.survey_yellow;
+  const ascProfile = useMemo(() => getAscensionProfile(save.selectedAscension), [save.selectedAscension]);
+  const maxStarterSlots = researchRank.rank >= 8 ? 2 : 1;
+
+  const toggleStarterModule = (modId: string) => {
+    foleyAudio.playDockLatch();
+    onUpdateSave((p) => {
+      const cur = p.starterLoadout ?? [];
+      if (cur.includes(modId)) {
+        return { ...p, starterLoadout: cur.filter((x) => x !== modId) };
+      }
+      if (cur.length >= maxStarterSlots) {
+        return { ...p, starterLoadout: [...cur.slice(1), modId] };
+      }
+      return { ...p, starterLoadout: [...cur, modId] };
+    });
+  };
 
   const selectLivery = (liveryId: HullLiveryId) => {
     const def = LIVERY_MAP[liveryId];
@@ -604,39 +625,44 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
               ))}
             </div>
 
-            {/* Compact Ascension + Winch Checkpoint Row */}
+            {/* Compact Ascension (with Named Modifier) + Winch Checkpoint Row */}
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
-              <div style={{ padding: '6px 9px', borderRadius: 9, background: 'var(--bg-plate-alt)', border: '1.5px solid var(--brass-main)', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <span style={{ fontSize: 11.5, fontWeight: 900, color: 'var(--ink-secondary)' }}>ASC</span>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <button
-                    type="button"
-                    className="brass-btn brass-btn-secondary"
-                    style={{ padding: '3px 9px', fontSize: 13 }}
-                    disabled={save.selectedAscension <= 1}
-                    onClick={() => {
-                      foleyAudio.playRatchetTick();
-                      onUpdateSave((p) => ({ ...p, selectedAscension: Math.max(1, p.selectedAscension - 1) }));
-                    }}
-                  >
-                    −
-                  </button>
-                  <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 900, fontSize: 14 }}>{save.selectedAscension}</span>
-                  <button
-                    type="button"
-                    className="brass-btn brass-btn-secondary"
-                    style={{ padding: '3px 9px', fontSize: 13 }}
-                    disabled={save.selectedAscension >= Math.min(15, save.stats.ascensionUnlocked)}
-                    onClick={() => {
-                      foleyAudio.playRatchetTick();
-                      onUpdateSave((p) => ({
-                        ...p,
-                        selectedAscension: Math.min(15, p.stats.ascensionUnlocked, p.selectedAscension + 1),
-                      }));
-                    }}
-                  >
-                    +
-                  </button>
+              <div style={{ padding: '6px 9px', borderRadius: 9, background: 'var(--bg-plate-alt)', border: '1.5px solid var(--brass-main)', display: 'flex', flexDirection: 'column', gap: 2 }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+                  <span style={{ fontSize: 11, fontWeight: 900, color: 'var(--ink-secondary)' }}>ASC</span>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="brass-btn brass-btn-secondary"
+                      style={{ padding: '2px 8px', fontSize: 13 }}
+                      disabled={save.selectedAscension <= 1}
+                      onClick={() => {
+                        foleyAudio.playRatchetTick();
+                        onUpdateSave((p) => ({ ...p, selectedAscension: Math.max(1, p.selectedAscension - 1) }));
+                      }}
+                    >
+                      −
+                    </button>
+                    <span style={{ fontFamily: 'var(--font-mono)', fontWeight: 900, fontSize: 13.5 }}>{save.selectedAscension}</span>
+                    <button
+                      type="button"
+                      className="brass-btn brass-btn-secondary"
+                      style={{ padding: '2px 8px', fontSize: 13 }}
+                      disabled={save.selectedAscension >= Math.min(15, save.stats.ascensionUnlocked)}
+                      onClick={() => {
+                        foleyAudio.playRatchetTick();
+                        onUpdateSave((p) => ({
+                          ...p,
+                          selectedAscension: Math.min(15, p.stats.ascensionUnlocked, p.selectedAscension + 1),
+                        }));
+                      }}
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
+                <div style={{ fontSize: 9.5, fontWeight: 800, color: 'var(--text-teal)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                  {ascProfile.title}
                 </div>
               </div>
 
@@ -679,7 +705,11 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
                 foleyAudio.unlock();
                 foleyAudio.playDockLatch();
                 f7Bridge.impact('heavy');
-                onLaunchDive(diveMode, diveMode === 'daily' || diveMode === 'gauntlet' ? 0 : launchDepthM);
+                onLaunchDive(
+                  diveMode,
+                  diveMode === 'daily' || diveMode === 'gauntlet' ? 0 : launchDepthM,
+                  diveMode === 'expedition' ? customSeedInput : undefined
+                );
               }}
             >
               <GuiIcon name="gui_launch" size={26} />
@@ -970,6 +1000,55 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
                     );
                   })}
                 </div>
+              </section>
+
+              {/* PRE-DIVE STARTER MODULE LOADOUT DECK (1 Slot Base · 2 Slots at Research Rank 8+) */}
+              <section className="marine-plate-compact" style={{ padding: 11 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                  <span className="brass-strip">
+                    STARTER LOADOUT ({(save.starterLoadout ?? []).length}/{maxStarterSlots})
+                  </span>
+                  <button
+                    type="button"
+                    className="brass-btn brass-btn-secondary"
+                    style={{ padding: '5px 10px', fontSize: 11 }}
+                    onClick={() => {
+                      foleyAudio.playSwitchClick();
+                      setShowLoadoutPicker(true);
+                    }}
+                  >
+                    EDIT SLOTS
+                  </button>
+                </div>
+                {(save.starterLoadout ?? []).length === 0 ? (
+                  <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+                    Pin any discovered Tech Log blueprint to start every dive equipped. (2nd slot unlocks at Research Rank 8.)
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {(save.starterLoadout ?? []).map((id) => {
+                      const mod = MODULE_MAP[id];
+                      if (!mod) return null;
+                      return (
+                        <div key={id} className="recessed-readout" style={{ display: 'flex', alignItems: 'center', gap: 8, padding: 7, borderRadius: 9 }}>
+                          <ModuleAtlasIcon category={mod.category} atlasIndex={mod.atlasIndex} size={36} rarity={mod.rarity} />
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div style={{ fontSize: 13, fontWeight: 900, color: 'var(--ink-primary)' }}>{mod.name}</div>
+                            <div style={{ fontSize: 11, color: 'var(--text-teal)', fontWeight: 800 }}>{mod.tags.join(' · ')}</div>
+                          </div>
+                          <button
+                            type="button"
+                            className="brass-btn brass-btn-secondary"
+                            style={{ padding: '4px 8px', fontSize: 10.5 }}
+                            onClick={() => toggleStarterModule(id)}
+                          >
+                            CLEAR
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </section>
 
               {/* ALLOY REFINERY EXCHANGE — PREVENTS CURRENCY DEADLOCK FOREVER */}
@@ -1387,6 +1466,18 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
                   }
                 />
                 <MarineToggleSwitch
+                  label="Auto-Fire on Lock-On"
+                  description="ON: Automatically fires harpoons when yellow reticle locks a threat (great for 1-hand play)."
+                  checked={Boolean(save.settings.autoFire)}
+                  onChange={(v) => onUpdateSave((p) => ({ ...p, settings: { ...p.settings, autoFire: v } }))}
+                />
+                <MarineToggleSwitch
+                  label="Left-Handed Controls"
+                  description="Swaps Thumb-Thruster to bottom-right and Action Triggers to bottom-left."
+                  checked={Boolean(save.settings.leftHanded)}
+                  onChange={(v) => onUpdateSave((p) => ({ ...p, settings: { ...p.settings, leftHanded: v } }))}
+                />
+                <MarineToggleSwitch
                   label="Battery Saver (30 FPS Eco)"
                   description="ON: 30 FPS eco render for cooler battery life. OFF: Full 60 FPS."
                   checked={save.settings.fpsMode === '30'}
@@ -1394,6 +1485,82 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
                     onUpdateSave((p) => ({ ...p, settings: { ...p.settings, fpsMode: v ? '30' : '60' } }))
                   }
                 />
+              </section>
+
+              {/* CUSTOM TRENCH SEED & OFFLINE SAVE TRANSFER */}
+              <section className="marine-plate-compact" style={{ padding: 11, display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <div className="brass-strip">CUSTOM SEED &amp; SAVE BACKUP</div>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    type="text"
+                    value={customSeedInput}
+                    onChange={(e) => setCustomSeedInput(e.target.value)}
+                    placeholder="Optional Trench Seed (e.g. TRENCH-7741)"
+                    style={{
+                      flex: 1,
+                      padding: '8px 10px',
+                      borderRadius: 8,
+                      border: '1.5px solid var(--brass-main)',
+                      background: 'var(--bg-plate)',
+                      color: 'var(--ink-primary)',
+                      fontSize: 12.5,
+                      fontFamily: 'var(--font-mono)',
+                    }}
+                  />
+                  {customSeedInput && (
+                    <button type="button" className="brass-btn brass-btn-secondary" style={{ padding: '6px 10px', fontSize: 11 }} onClick={() => setCustomSeedInput('')}>
+                      CLEAR
+                    </button>
+                  )}
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 7 }}>
+                  <button
+                    type="button"
+                    className="brass-btn brass-btn-secondary"
+                    style={{ padding: '7px 8px', fontSize: 11.5 }}
+                    onClick={() => {
+                      const code = exportSaveCode(save);
+                      setTransferText(code);
+                      navigator.clipboard?.writeText(code).catch(() => {});
+                      setTransferMsg('Backup code copied & ready below.');
+                    }}
+                  >
+                    EXPORT SAVE
+                  </button>
+                  <button
+                    type="button"
+                    className="brass-btn brass-btn-teal"
+                    style={{ padding: '7px 8px', fontSize: 11.5 }}
+                    onClick={() => {
+                      const imported = importSaveCode(transferText);
+                      if (!imported) {
+                        setTransferMsg('Invalid ABR1 backup code.');
+                        return;
+                      }
+                      onUpdateSave(() => imported);
+                      setTransferMsg('Save imported successfully!');
+                    }}
+                  >
+                    IMPORT SAVE
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  value={transferText}
+                  onChange={(e) => setTransferText(e.target.value)}
+                  placeholder="Paste ABR1:... backup code here"
+                  style={{
+                    width: '100%',
+                    padding: '7px 10px',
+                    borderRadius: 8,
+                    border: '1.5px solid var(--brass-main)',
+                    background: 'var(--bg-plate)',
+                    color: 'var(--ink-primary)',
+                    fontSize: 11.5,
+                    fontFamily: 'var(--font-mono)',
+                  }}
+                />
+                {transferMsg && <div style={{ fontSize: 11.5, fontWeight: 800, color: 'var(--text-teal)' }}>{transferMsg}</div>}
               </section>
 
               <section className="marine-plate-compact" style={{ padding: 11, display: 'flex', flexDirection: 'column', gap: 9 }}>
@@ -1615,6 +1782,57 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
           >
             UPGRADE
           </button>
+        </div>
+      )}
+
+      {/* STARTER MODULE LOADOUT PICKER MODAL */}
+      {showLoadoutPicker && (
+        <div className="modal-backdrop" onClick={() => setShowLoadoutPicker(false)}>
+          <div className="marine-plate modal-scroll" style={{ padding: 15 }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+              <span className="brass-strip">
+                PIN STARTER MODULES ({(save.starterLoadout ?? []).length}/{maxStarterSlots})
+              </span>
+              <button type="button" className="brass-btn brass-btn-secondary" style={{ padding: '5px 12px', fontSize: 12 }} onClick={() => setShowLoadoutPicker(false)}>
+                DONE
+              </button>
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+              {save.discoveredModules.map((id) => {
+                const m = MODULE_MAP[id];
+                if (!m) return null;
+                const equipped = (save.starterLoadout ?? []).includes(id);
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => toggleStarterModule(id)}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 10,
+                      padding: 9,
+                      borderRadius: 9,
+                      border: `2px solid ${equipped ? '#38E396' : 'var(--brass-main)'}`,
+                      background: equipped ? 'rgba(20, 175, 110, 0.16)' : 'var(--bg-plate-alt)',
+                      color: 'var(--ink-primary)',
+                      textAlign: 'left',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <ModuleAtlasIcon category={m.category} atlasIndex={m.atlasIndex} size={42} rarity={m.rarity} />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <strong style={{ fontSize: 13.5 }}>{m.name}</strong>
+                      <div style={{ fontSize: 11.5, color: 'var(--ink-secondary)' }}>{m.description}</div>
+                    </div>
+                    <span style={{ fontSize: 11, fontWeight: 900, color: equipped ? 'var(--text-green)' : 'var(--ink-muted)' }}>
+                      {equipped ? 'PINNED ✓' : 'PIN'}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
       )}
 

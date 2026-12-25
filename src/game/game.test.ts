@@ -1,10 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { ObjectPool, SpatialHashGrid } from '../engine/spatialGrid';
 import { hashSeedString, TrenchWorldGenerator, type WorldEntity } from '../engine/worldGen';
+import { getAscensionProfile } from './ascension';
 import { CAMPAIGN_ACTS, HULL_LIVERIES } from './campaign';
 import { MODULE_CATALOG } from './catalog';
 import { computeResearchRank, generateContracts, getUpgradeCost, REFINERY_RATES } from './economy';
-import { computeOfflineReward, createDefaultSave } from './saveSystem';
+import { computeOfflineReward, createDefaultSave, exportSaveCode, importSaveCode } from './saveSystem';
 import { computeActiveSynergies, SYNERGY_LIST } from './synergies';
 import { ACHIEVEMENTS, ATLAS_META, HULLS, ORES, STRATA } from './worldData';
 
@@ -172,5 +173,19 @@ describe('Abyssal Rig Catalog, Synergies & Compliance', () => {
     const boss = gGen.spawnGauntletWave(0, gEnts);
     const pods = gEnts.filter((e) => e.kind === 'boss_hardpoint' && e.parentBossId === boss.id);
     expect(pods.length).toBe(2);
+
+    // Ascension 1-15 named profiles & portable offline Save Transfer export/import
+    const asc1 = getAscensionProfile(1);
+    const asc15 = getAscensionProfile(15);
+    expect(asc15.payoutBonusPct).toBeGreaterThan(asc1.payoutBonusPct);
+    expect(asc15.mineFuseMult).toBeLessThan(asc1.mineFuseMult);
+
+    const def = createDefaultSave();
+    const code = exportSaveCode({ ...def, credits: 777, starterLoadout: ['drills_01'] });
+    const restored = importSaveCode(code);
+    expect(restored).not.toBeNull();
+    expect(restored!.credits).toBe(777);
+    expect(restored!.starterLoadout).toEqual(['drills_01']);
+    expect(importSaveCode('INVALID_CODE')).toBeNull();
   });
 });
