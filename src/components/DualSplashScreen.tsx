@@ -66,7 +66,7 @@ export const DualSplashScreen: React.FC<DualSplashScreenProps> = ({ onComplete }
         }}
       >
         <img
-          src="./assets/art/game_splash_portrait.png"
+          src="./assets/art/game_splash_portrait.webp"
           alt="Abyssal Rig: Bathyscaphe Descent"
           style={{
             position: 'absolute',

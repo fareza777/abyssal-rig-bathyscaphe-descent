@@ -7,16 +7,19 @@ export const CHUNK_HEIGHT = 420;
 
 export type EntityKind =
   | 'rock'
+  | 'cracked_wall'
   | 'ore'
   | 'sunken_hull'
   | 'salvage_crate'
   | 'docking_beacon'
+  | 'relay_pod'
   | 'thermal_vent'
   | 'naval_mine'
   | 'defense_turret'
   | 'drill_drone'
   | 'rockslide'
-  | 'boss';
+  | 'boss'
+  | 'boss_hardpoint';
 
 export interface WorldEntity {
   id: number;
@@ -34,6 +37,9 @@ export interface WorldEntity {
   stratumIndex: number;
   revealedTimer: number;
   beaconUsed?: boolean;
+  relayUsed?: boolean;
+  parentBossId?: number;
+  hardpointSlot?: -1 | 1;
   fireCooldown: number;
   phaseTimer: number;
   originX: number;
@@ -98,6 +104,7 @@ export class TrenchWorldGenerator {
   }
 
   public ensureChunksAround(worldY: number, entities: WorldEntity[]): void {
+    if (this.mode === 'gauntlet') return;
     const currentChunk = Math.max(0, Math.floor(worldY / CHUNK_HEIGHT));
     const start = Math.max(0, currentChunk - 1);
     const end = currentChunk + 3;
@@ -106,6 +113,116 @@ export class TrenchWorldGenerator {
         this.generatedChunks.add(c);
         this.generateChunk(c, entities);
       }
+    }
+  }
+
+  /** Spawns a dedicated Deep-Core Gauntlet Boss Rush wave arena with 2 destructible hardpoints! */
+  public spawnGauntletWave(waveIdx: number, out: WorldEntity[]): WorldEntity {
+    const sDef = STRATA[Math.min(STRATA.length - 1, waveIdx)];
+    const ascHpMult = 1 + (this.ascension - 1) * 0.14 + waveIdx * 0.08;
+    const arenaY = 340 + waveIdx * 420;
+    const bossId = this.nextEntityId++;
+    const bhp = Math.round(sDef.bossHp * 0.88 * ascHpMult);
+    const boss: WorldEntity = {
+      id: bossId,
+      kind: 'boss',
+      x: WORLD_WIDTH * 0.5,
+      y: arenaY,
+      vx: 52 + waveIdx * 8,
+      vy: 0,
+      radius: 54,
+      hp: bhp,
+      maxHp: bhp,
+      spriteKey: sDef.bossSprite,
+      rotation: 0,
+      stratumIndex: sDef.index,
+      revealedTimer: 0,
+      fireCooldown: 1.5,
+      phaseTimer: 0,
+      originX: WORLD_WIDTH * 0.5,
+      originY: arenaY,
+      bossName: sDef.bossName,
+      bossCode: `GAUNTLET ${waveIdx + 1}/5`,
+      hitFlash: 0,
+      alive: true,
+    };
+    out.push(boss);
+    this.spawnBossHardpoints(boss, out);
+
+    // Tactical cover rocks + bonus supply crate
+    for (const side of [-1, 1]) {
+      out.push({
+        id: this.nextEntityId++,
+        kind: 'rock',
+        x: WORLD_WIDTH * 0.5 + side * 142,
+        y: arenaY - 96,
+        vx: 0,
+        vy: 0,
+        radius: 30,
+        hp: 80,
+        maxHp: 80,
+        spriteKey: sDef.rockSprite,
+        rotation: side * 0.6,
+        stratumIndex: sDef.index,
+        revealedTimer: 0,
+        fireCooldown: 0,
+        phaseTimer: 0,
+        originX: WORLD_WIDTH * 0.5 + side * 142,
+        originY: arenaY - 96,
+        hitFlash: 0,
+        alive: true,
+      });
+    }
+    out.push({
+      id: this.nextEntityId++,
+      kind: 'salvage_crate',
+      x: WORLD_WIDTH * 0.5 + (waveIdx % 2 === 0 ? -125 : 125),
+      y: arenaY + 86,
+      vx: 0,
+      vy: 0,
+      radius: 25,
+      hp: 34,
+      maxHp: 34,
+      spriteKey: 'prop_salvage_crate',
+      rotation: 0.14,
+      stratumIndex: sDef.index,
+      revealedTimer: 0,
+      fireCooldown: 0,
+      phaseTimer: 0,
+      originX: WORLD_WIDTH * 0.5,
+      originY: arenaY + 86,
+      hitFlash: 0,
+      alive: true,
+    });
+    return boss;
+  }
+
+  private spawnBossHardpoints(boss: WorldEntity, out: WorldEntity[]): void {
+    const podHp = Math.max(55, Math.round(boss.maxHp * 0.24));
+    for (const slot of [-1, 1] as const) {
+      out.push({
+        id: this.nextEntityId++,
+        kind: 'boss_hardpoint',
+        x: boss.x + slot * 66,
+        y: boss.y + 8,
+        vx: 0,
+        vy: 0,
+        radius: 21,
+        hp: podHp,
+        maxHp: podHp,
+        spriteKey: 'boss_hardpoint',
+        rotation: 0,
+        stratumIndex: boss.stratumIndex,
+        revealedTimer: 0,
+        parentBossId: boss.id,
+        hardpointSlot: slot,
+        fireCooldown: 1.4,
+        phaseTimer: 0,
+        originX: boss.x + slot * 66,
+        originY: boss.y + 8,
+        hitFlash: 0,
+        alive: true,
+      });
     }
   }
 
@@ -320,6 +437,64 @@ export class TrenchWorldGenerator {
       });
     }
 
+    // 3c) Sonar-Revealed Destructible Cracked Secret Vault Walls!
+    if (chunkIdx >= 1 && rng.next() < 0.62) {
+      const side = rng.next() < 0.5 ? -1 : 1;
+      const wx = side < 0 ? rng.range(62, 108) : rng.range(WORLD_WIDTH - 108, WORLD_WIDTH - 62);
+      const wy = yTop + rng.range(85, CHUNK_HEIGHT - 85);
+      const whp = (46 + stratum.index * 22) * ascHpMult;
+      out.push({
+        id: this.nextEntityId++,
+        kind: 'cracked_wall',
+        x: wx,
+        y: wy,
+        vx: 0,
+        vy: 0,
+        radius: 34,
+        hp: whp,
+        maxHp: whp,
+        spriteKey: 'prop_cracked_wall',
+        rotation: side < 0 ? 0.14 : -0.14,
+        oreId: pickOreForStratum(Math.min(5, stratum.index + 1), rng),
+        stratumIndex: stratum.index,
+        revealedTimer: 0,
+        fireCooldown: 0,
+        phaseTimer: 0,
+        originX: wx,
+        originY: wy,
+        hitFlash: 0,
+        alive: true,
+      });
+    }
+
+    // 3d) Mid-Dive Tactical Sunken Research Relay Pod (2-choice non-combat engineering event!)
+    if (chunkIdx >= 1 && chunkIdx % 2 === 1 && rng.next() < 0.78) {
+      const rx = Math.max(105, Math.min(WORLD_WIDTH - 105, channelCenterX + rng.range(-70, 70)));
+      const ry = yTop + rng.range(115, CHUNK_HEIGHT - 115);
+      out.push({
+        id: this.nextEntityId++,
+        kind: 'relay_pod',
+        x: rx,
+        y: ry,
+        vx: 0,
+        vy: 0,
+        radius: 30,
+        hp: 99999,
+        maxHp: 99999,
+        spriteKey: 'prop_relay_pod',
+        rotation: 0,
+        stratumIndex: stratum.index,
+        revealedTimer: 0,
+        relayUsed: false,
+        fireCooldown: 0,
+        phaseTimer: 0,
+        originX: rx,
+        originY: ry,
+        hitFlash: 0,
+        alive: true,
+      });
+    }
+
     // 4) Sunken Freighter Bulkhead Wrecks (Stratum 3+)
     if (stratum.index >= 3 && rng.next() < 0.72) {
       const side = rng.next() < 0.5 ? 1 : -1;
@@ -474,7 +649,7 @@ export class TrenchWorldGenerator {
         this.spawnedBossIndices.add(bIdx);
         const sDef = STRATA[bIdx];
         const bhp = Math.round(sDef.bossHp * ascHpMult);
-        out.push({
+        const bossEnt: WorldEntity = {
           id: this.nextEntityId++,
           kind: 'boss',
           x: WORLD_WIDTH * 0.5,
@@ -496,7 +671,9 @@ export class TrenchWorldGenerator {
           bossCode: sDef.bossCode,
           hitFlash: 0,
           alive: true,
-        });
+        };
+        out.push(bossEnt);
+        this.spawnBossHardpoints(bossEnt, out);
       }
     }
 
@@ -508,7 +685,7 @@ export class TrenchWorldGenerator {
         this.spawnedBossIndices.add(bossKey);
         const sDef = STRATA[4];
         const bhp = Math.round(sDef.bossHp * (1.35 + endlessTier * 0.4) * ascHpMult);
-        out.push({
+        const bossEnt: WorldEntity = {
           id: this.nextEntityId++,
           kind: 'boss',
           x: WORLD_WIDTH * 0.5,
@@ -530,7 +707,9 @@ export class TrenchWorldGenerator {
           bossCode: 'ENDLESS DREDGER',
           hitFlash: 0,
           alive: true,
-        });
+        };
+        out.push(bossEnt);
+        this.spawnBossHardpoints(bossEnt, out);
       }
     }
   }

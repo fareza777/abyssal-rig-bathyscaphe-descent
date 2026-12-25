@@ -1,7 +1,8 @@
 import { foleyAudio } from '../audio/foleyAudio';
+import { LIVERY_MAP } from '../game/campaign';
 import { MODULE_CATALOG, MODULE_MAP } from '../game/catalog';
 import { computeResearchRank } from '../game/economy';
-import { computeActiveSynergies } from '../game/synergies';
+import { computeActiveSynergies, SYNERGY_MAP } from '../game/synergies';
 import type {
   CargoChunkItem,
   DiveMode,
@@ -13,6 +14,7 @@ import type {
 } from '../game/types';
 import { getStratumForDepth, HULL_MAP, ORE_MAP, STRATA } from '../game/worldData';
 import { f7Bridge } from '../native/f7Bridge';
+import { ObjectPool, SpatialHashGrid } from './spatialGrid';
 import { type SpriteDrawItem, WebGL2NormalRenderer } from './webglRenderer';
 import {
   hashSeedString,
@@ -47,19 +49,22 @@ interface Projectile {
   life: number;
   color: string;
   voltaicChains: number;
-  isCrit?: boolean;
+  isCrit: boolean;
 }
 
 interface SonarRing {
+  active: boolean;
   x: number;
   y: number;
   radius: number;
   maxRadius: number;
   alpha: number;
   color: string;
+  isShockwave: boolean;
 }
 
 interface ArcBolt {
+  active: boolean;
   x1: number;
   y1: number;
   x2: number;
@@ -68,6 +73,7 @@ interface ArcBolt {
 }
 
 interface DropOre {
+  active: boolean;
   x: number;
   y: number;
   vx: number;
@@ -83,28 +89,66 @@ interface RockslideWarning {
   maxTimer: number;
 }
 
+interface RisingCapsule {
+  active: boolean;
+  x: number;
+  y: number;
+  vy: number;
+}
+
+export interface BeaconDraftChoice {
+  module: ModuleDef;
+  nextTier: 1 | 2 | 3;
+  synergyUnlockHint: string | null;
+}
+
 export interface BeaconChoiceState {
   beaconId: number;
   depthM: number;
   bankedCredits: number;
-  choices: ModuleDef[];
+  choices: BeaconDraftChoice[];
   bonusChoiceUsed: boolean;
+  isGauntletIntermission?: boolean;
+  gauntletNextWave?: number;
+}
+
+export interface RelayEventState {
+  relayId: number;
+  depthM: number;
+  dataCredits: number;
 }
 
 export interface DiveCallbacks {
   onHudUpdate: (hud: HudTelemetry) => void;
   onBeaconOpen: (state: BeaconChoiceState) => void;
+  onRelayOpen: (state: RelayEventState) => void;
   onEmergencyOffer: (reason: string) => void;
   onRunEnd: (summary: RunSummary) => void;
   onDiscoverOre: (oreId: OreId) => void;
+  onDiscoverModule: (moduleId: string) => void;
   onBossDefeated: (bossId: string) => void;
 }
 
-const PARTICLE_POOL_SIZE = 300;
+const FIXED_DT = 1 / 60;
 const STRATUM_PAYOUT_MULT = [1.0, 1.32, 1.75, 2.30, 3.10];
 
+const STRATUM_MECHANIC_LABELS = [
+  'CROSS-CURRENT DRIFT',
+  'SONIC ECHO RESONANCE',
+  'MAGNETIC HULL DRAG',
+  'GEOTHERMAL VENT SURGE',
+  'HADAL CRUSH DARKNESS',
+];
+
 // Smooth optical water color stops for continuous depth absorption (ZERO snapping or tile seams!)
-const DEPTH_COLORS: Array<{ depthM: number; top: [number, number, number]; bot: [number, number, number]; cliffFar: [number, number, number]; cliffNear: [number, number, number]; vein: [number, number, number] }> = [
+const DEPTH_COLORS: Array<{
+  depthM: number;
+  top: [number, number, number];
+  bot: [number, number, number];
+  cliffFar: [number, number, number];
+  cliffNear: [number, number, number];
+  vein: [number, number, number];
+}> = [
   { depthM: 0,    top: [54, 206, 222], bot: [14, 128, 152], cliffFar: [14, 92, 108],  cliffNear: [22, 68, 78],  vein: [48, 224, 222] },
   { depthM: 300,  top: [16, 102, 124], bot: [8, 52, 72],    cliffFar: [9, 44, 58],    cliffNear: [14, 34, 46],  vein: [44, 154, 245] },
   { depthM: 800,  top: [10, 48, 62],   bot: [6, 24, 34],    cliffFar: [14, 28, 34],   cliffNear: [24, 26, 28],  vein: [204, 142, 48] },
@@ -151,15 +195,16 @@ export class DiveEngine {
   private renderer: WebGL2NormalRenderer;
   private fxCtx: CanvasRenderingContext2D;
   private bgCtx: CanvasRenderingContext2D;
-  private surfaceImg = new Image();
   private bargeImg = new Image();
-  private causticImg = new Image();
   private bubbleImg = new Image();
   private repairImg = new Image();
   private o2Img = new Image();
+  private megaImgs: HTMLImageElement[] = [];
 
   private rafId = 0;
   private lastTs = 0;
+  private accumulator = 0;
+  private renderFrameCounter = 0;
   private paused = false;
   private running = false;
   private elapsedSec = 0;
@@ -173,6 +218,12 @@ export class DiveEngine {
   private mode: DiveMode;
   private callbacks: DiveCallbacks;
   private worldGen: TrenchWorldGenerator;
+  private hullTintRgb: [number, number, number];
+
+  // Splashdown & Gauntlet State
+  private splashdownTimer = 0;
+  private gauntletWaveIdx = 0;
+  private gauntletWavePending = false;
 
   // Player Submersible State
   private px = WORLD_WIDTH * 0.5;
@@ -207,14 +258,19 @@ export class DiveEngine {
   private thermalResist = 0;
   private hullRepairRate = 0;
 
-  // Run Telemetry & Combat Counters
+  // Module Installations & MK-I/II/III Overclock Tiers!
   private installedIds: string[] = [];
+  private moduleTiers = new Map<string, number>();
+
+  // Run Telemetry & Counters
   private cargoKg = 0;
   private cargoValue = 0;
   private runCredits = 0;
   private runScrap = 0;
   private oresMined = 0;
   private cratesBroken = 0;
+  private vaultsBreached = 0;
+  private relaysActivated = 0;
   private maxDepthM = 0;
   private bossesDestroyed = 0;
   private minesCleared = 0;
@@ -223,7 +279,10 @@ export class DiveEngine {
   private cargoChunks: CargoChunkItem[] = [];
   private nextChunkId = 1;
   private emergencySealUsed = false;
+  private capsuleUsed = false;
+  private risingCapsule: RisingCapsule = { active: false, x: 0, y: 0, vy: 0 };
   private nearBeaconId: number | null = null;
+  private nearRelayId: number | null = null;
   private lockedTargetId: number | null = null;
   private lastStratumIdx = 1;
   private stratumBanner: { index: number; name: string; depthLabel: string } | null = null;
@@ -237,7 +296,7 @@ export class DiveEngine {
   private weaponCd = 0;
   private ballastCd = 0;
   private ballastBoostTimer = 0;
-  private shieldTimer = 0; // Invulnerable Hydro-Shield dash on Purge!
+  private shieldTimer = 0;
   private drillSurgeTimer = 0;
   private isDrilling = false;
   private holdingFire = false;
@@ -245,22 +304,21 @@ export class DiveEngine {
   private hitStopTimer = 0;
   private screenShake = 0;
   private inThermalPlume = false;
+  private crushOverclock = false;
   private playerHitFlash = 0;
   private rockslideSpawnTimer = 7.5;
   private nextDynamicId = 900_000;
 
-  // Dynamic per-entity AI states (mine proximity fuse, drone lunge/overheat, boss attack phase)
+  // Dynamic AI States
   private mineFuse = new Map<number, number>();
   private droneState = new Map<number, { mode: 'patrol' | 'charge' | 'lunge' | 'overheat'; timer: number; lx: number; ly: number }>();
   private bossState = new Map<number, { phase: 1 | 2; mode: 'sweep' | 'spiral' | 'charge' | 'vulnerable'; timer: number; spiralAng: number }>();
 
-  // Controls
+  // Controls & Camera
   private joyX = 0;
   private joyY = 0;
   private followTarget: { x: number; y: number } | null = null;
   private keys = new Set<string>();
-
-  // Camera
   private camX = 0;
   private camY = 0;
   private viewW = WORLD_WIDTH;
@@ -268,14 +326,16 @@ export class DiveEngine {
   private cssW = 390;
   private cssH = 844;
 
-  // World Pools
+  // World & Pro-Grade Zero-Allocation Engine Pools + Spatial Hash Grid
   private entities: WorldEntity[] = [];
-  private particles: Particle[] = [];
-  private projectiles: Projectile[] = [];
-  private sonarRings: SonarRing[] = [];
-  private arcBolts: ArcBolt[] = [];
-  private dropOres: DropOre[] = [];
+  private spatialGrid = new SpatialHashGrid<WorldEntity>(110);
+  private particlePool: ObjectPool<Particle>;
+  private projectilePool: ObjectPool<Projectile>;
+  private sonarRingPool: ObjectPool<SonarRing>;
+  private arcBoltPool: ObjectPool<ArcBolt>;
+  private dropOrePool: ObjectPool<DropOre>;
   private rockslideWarnings: RockslideWarning[] = [];
+  private siltMotes: Array<{ x: number; y: number; r: number; spd: number }> = [];
 
   constructor(
     bgCanvas: HTMLCanvasElement,
@@ -292,54 +352,123 @@ export class DiveEngine {
     this.bgCtx = bgCanvas.getContext('2d')!;
     this.renderer = new WebGL2NormalRenderer(glCanvas);
     this.fxCtx = fxCanvas.getContext('2d')!;
+    this.hullTintRgb = (LIVERY_MAP[save.selectedLivery] ?? LIVERY_MAP.survey_yellow).tintRgb;
 
-    this.surfaceImg.src = './assets/art/backdrop_sunlit_shelf.jpg';
-    this.bargeImg.src = save.settings.theme === 'dark' ? './assets/art/barge_vessel_night.png' : './assets/art/barge_vessel_day.png';
-    this.causticImg.src = './assets/vfx/vfx_caustics.png';
+    this.bargeImg.src =
+      save.settings.theme === 'dark' ? './assets/art/barge_vessel_night.webp' : './assets/art/barge_vessel_day.webp';
     this.bubbleImg.src = './assets/vfx/vfx_bubble.png';
     this.repairImg.src = './assets/vfx/pickup_repair.png';
     this.o2Img.src = './assets/vfx/pickup_o2.png';
 
-    for (let i = 0; i < PARTICLE_POOL_SIZE; i++) {
-      this.particles.push({
-        active: false,
-        kind: 'bubble',
-        x: 0,
-        y: 0,
-        vx: 0,
-        vy: 0,
-        size: 6,
-        life: 0,
-        maxLife: 1,
-        color: '#ffffff',
+    for (const src of [
+      './assets/art/mega_ship_bow.webp',
+      './assets/art/mega_bridge_truss.webp',
+      './assets/art/mega_pipeline.webp',
+      './assets/art/mega_fault_arch.webp',
+    ]) {
+      const im = new Image();
+      im.src = src;
+      this.megaImgs.push(im);
+    }
+
+    // Initialize Zero-Allocation Object Pools
+    this.particlePool = new ObjectPool<Particle>(320, () => ({
+      active: false,
+      kind: 'bubble',
+      x: 0,
+      y: 0,
+      vx: 0,
+      vy: 0,
+      size: 6,
+      life: 0,
+      maxLife: 1,
+      color: '#ffffff',
+    }));
+    this.projectilePool = new ObjectPool<Projectile>(160, () => ({
+      active: false,
+      fromPlayer: true,
+      x: 0,
+      y: 0,
+      vx: 0,
+      vy: 0,
+      damage: 10,
+      life: 0,
+      color: '#FFD358',
+      voltaicChains: 0,
+      isCrit: false,
+    }));
+    this.sonarRingPool = new ObjectPool<SonarRing>(36, () => ({
+      active: false,
+      x: 0,
+      y: 0,
+      radius: 10,
+      maxRadius: 120,
+      alpha: 0,
+      color: '#34F4EC',
+      isShockwave: false,
+    }));
+    this.arcBoltPool = new ObjectPool<ArcBolt>(32, () => ({
+      active: false,
+      x1: 0,
+      y1: 0,
+      x2: 0,
+      y2: 0,
+      life: 0,
+    }));
+    this.dropOrePool = new ObjectPool<DropOre>(72, () => ({
+      active: false,
+      x: 0,
+      y: 0,
+      vx: 0,
+      vy: 0,
+      kind: 'ore',
+      life: 0,
+    }));
+
+    // Floating marine snow / illuminated silt motes
+    for (let i = 0; i < 42; i++) {
+      this.siltMotes.push({
+        x: Math.random() * WORLD_WIDTH,
+        y: Math.random() * 1000,
+        r: 1.1 + Math.random() * 1.9,
+        spd: 6 + Math.random() * 14,
       });
     }
 
+    const today = new Date().toISOString().slice(0, 10);
     const seed =
       mode === 'daily'
-        ? hashSeedString(`abyssal_daily_${new Date().toISOString().slice(0, 10)}`)
+        ? hashSeedString(`abyssal_daily_${today}`)
+        : mode === 'gauntlet'
+        ? hashSeedString(`abyssal_gauntlet_${Date.now()}`)
         : hashSeedString(`abyssal_run_${Date.now()}_${Math.random()}`);
     this.worldGen = new TrenchWorldGenerator(seed, mode, save.selectedAscension);
 
     this.recomputeStats(true);
-    if (startDepthM > 0) {
-      this.py = Math.max(74, startDepthM * PIXELS_PER_METER);
-      this.maxDepthM = startDepthM;
-      this.lastStratumIdx = getStratumForDepth(startDepthM).index;
-    }
-    this.worldGen.ensureChunksAround(this.py, this.entities);
 
-    for (let i = 0; i < 42; i++) {
-      this.spawnParticle(
-        'silt',
-        Math.random() * WORLD_WIDTH,
-        this.py + (Math.random() - 0.5) * 820,
-        (Math.random() - 0.5) * 9,
-        -4 - Math.random() * 8,
-        2 + Math.random() * 2.5,
-        4 + Math.random() * 4,
-        'rgba(195,248,255,0.45)'
-      );
+    if (mode === 'gauntlet') {
+      this.py = 180;
+      this.camY = 0;
+      this.gauntletWaveIdx = 0;
+      this.worldGen.spawnGauntletWave(0, this.entities);
+      this.maxDepthM = 285;
+      this.splashdownTimer = 0.75;
+      this.pvy = 130;
+    } else {
+      const clampedStartM = Math.max(0, Math.min(2500, startDepthM));
+      if (clampedStartM === 0) {
+        // Seamless Animated Splashdown Launch directly from the 3D Surface Research Barge!
+        this.py = 18;
+        this.pvy = 185;
+        this.splashdownTimer = 1.05;
+        this.camY = 0;
+      } else {
+        this.py = 78 + clampedStartM * PIXELS_PER_METER;
+        this.camY = Math.max(0, this.py - 320);
+      }
+      this.maxDepthM = clampedStartM;
+      this.lastStratumIdx = getStratumForDepth(clampedStartM).index;
+      this.worldGen.ensureChunksAround(this.py, this.entities);
     }
   }
 
@@ -348,31 +477,58 @@ export class DiveEngine {
     this.cssW = Math.max(1, cssW);
     this.cssH = Math.max(1, cssH);
     this.viewW = WORLD_WIDTH;
-    this.viewH = Math.max(640, (cssH / Math.max(1, cssW)) * WORLD_WIDTH);
+    this.viewH = WORLD_WIDTH * (this.cssH / this.cssW);
 
-    for (const c of [this.bgCtx.canvas, this.fxCtx.canvas]) {
-      c.width = Math.round(this.cssW * dpr);
-      c.height = Math.round(this.cssH * dpr);
+    for (const ctx of [this.bgCtx, this.fxCtx]) {
+      const c = ctx.canvas;
+      const pw = Math.round(this.cssW * dpr);
+      const ph = Math.round(this.cssH * dpr);
+      if (c.width !== pw || c.height !== ph) {
+        c.width = pw;
+        c.height = ph;
+      }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
-    this.bgCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    this.fxCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
     this.renderer.resize(this.cssW, this.cssH, dpr);
   }
 
   public start(): void {
     if (this.running) return;
     this.running = true;
-    this.paused = false;
     this.lastTs = performance.now();
+    this.accumulator = 0;
+    foleyAudio.unlock();
     foleyAudio.setAmbientMode('underwater');
-    foleyAudio.playVoiceCallout('vo_launch', 12000);
-    const st = getStratumForDepth(this.maxDepthM);
-    this.stratumBanner = {
-      index: st.index,
-      name: st.name,
-      depthLabel: st.index < 5 ? `${st.minDepthM}m – ${st.maxDepthM}m` : `${st.minDepthM}m+ HADAL`,
-    };
-    this.stratumBannerTimer = 2.6;
+    foleyAudio.playBallastPurge();
+    foleyAudio.playVoiceCallout('vo_launch', 5000);
+
+    // Burst splashdown foam bubbles!
+    for (let i = 0; i < 24; i++) {
+      this.spawnParticle(
+        'bubble',
+        this.px + (Math.random() - 0.5) * 56,
+        58 + Math.random() * 24,
+        (Math.random() - 0.5) * 110,
+        -25 - Math.random() * 55,
+        4 + Math.random() * 7,
+        0.9 + Math.random() * 0.8,
+        '#D6FCFF'
+      );
+    }
+
+    if (this.mode === 'gauntlet') {
+      this.stratumBanner = { index: 1, name: 'DEEP-CORE GAUNTLET', depthLabel: 'WAVE 1 / 5 · BOSS RUSH' };
+      this.stratumBannerTimer = 2.8;
+    } else {
+      const st = getStratumForDepth(this.maxDepthM);
+      this.stratumBanner = {
+        index: st.index,
+        name: st.name,
+        depthLabel: st.index < 5 ? `${st.minDepthM}m – ${st.maxDepthM}m` : `${st.minDepthM}m+ HADAL`,
+      };
+      this.stratumBannerTimer = 2.6;
+    }
+
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
     this.rafId = requestAnimationFrame(this.loop);
@@ -388,7 +544,10 @@ export class DiveEngine {
 
   public setPaused(p: boolean): void {
     this.paused = p;
-    if (!p) this.lastTs = performance.now();
+    if (!p) {
+      this.lastTs = performance.now();
+      this.accumulator = 0;
+    }
   }
 
   public setHoldingFire(holding: boolean): void {
@@ -428,6 +587,8 @@ export class DiveEngine {
       this.triggerDrillHarpoon();
     } else if (e.code === 'KeyQ' || e.code === 'ShiftLeft') {
       this.triggerBallastPurge();
+    } else if (e.code === 'KeyC') {
+      this.launchSalvageCapsule();
     }
   };
 
@@ -444,8 +605,10 @@ export class DiveEngine {
     const masteryMult = 1 + masteryStars * 0.08;
     const research = computeResearchRank(this.save);
     const up = this.save.permanentUpgrades;
-    const installedDefs = this.installedIds.map((id) => MODULE_MAP[id]).filter(Boolean);
-    const synergies = computeActiveSynergies(installedDefs, hullDef.starterTag);
+    const uniqueDefs = Array.from(this.moduleTiers.keys())
+      .map((id) => MODULE_MAP[id])
+      .filter(Boolean);
+    const synergies = computeActiveSynergies(uniqueDefs, hullDef.starterTag);
 
     let drillBonusPct = up.drillTorque * 14 + research.drillBonusPct;
     let drillRadAdd = 0;
@@ -470,34 +633,40 @@ export class DiveEngine {
     let thermRes = 0;
     let repair = 0;
 
-    const apply = (st: ModuleDef['stats']) => {
-      if (st.drillPower) drillBonusPct += st.drillPower;
-      if (st.drillRadius) drillRadAdd += st.drillRadius;
-      if (st.maxHull) maxHullAdd += st.maxHull;
-      if (st.pressureRating) pressureAdd += st.pressureRating;
-      if (st.maxOxygen) maxO2Add += st.maxOxygen;
-      if (st.maxBattery) maxBatAdd += st.maxBattery;
-      if (st.thrustPower) thrustPct += st.thrustPower;
-      if (st.cargoWeightMitigation) weightMit += st.cargoWeightMitigation;
-      if (st.ballastPower) ballastPct += st.ballastPower;
-      if (st.sonarRadius) sonarAdd += st.sonarRadius;
-      if (st.sonarCooldownMult) sonarCdMult *= st.sonarCooldownMult;
-      if (st.headlampRange) lampRangeAdd += st.headlampRange;
-      if (st.headlampSpread) lampSpreadAdd += st.headlampSpread;
-      if (st.weaponDamage) weapDmgAdd += st.weaponDamage;
-      if (st.weaponCooldownMult) weapCdMult *= st.weaponCooldownMult;
-      if (st.voltaicChains) chains += st.voltaicChains;
-      if (st.magnetRadius) magAdd += st.magnetRadius;
-      if (st.cargoCapacity) cargoAdd += st.cargoCapacity;
-      if (st.droneCount) drones += st.droneCount;
-      if (st.oreValueMult) oreValPct += st.oreValueMult;
-      if (st.thermalResist) thermRes += st.thermalResist;
-      if (st.hullRepairRate) repair += st.hullRepairRate;
+    const apply = (st: ModuleDef['stats'], mult = 1) => {
+      if (st.drillPower) drillBonusPct += st.drillPower * mult;
+      if (st.drillRadius) drillRadAdd += st.drillRadius * mult;
+      if (st.maxHull) maxHullAdd += st.maxHull * mult;
+      if (st.pressureRating) pressureAdd += st.pressureRating * mult;
+      if (st.maxOxygen) maxO2Add += st.maxOxygen * mult;
+      if (st.maxBattery) maxBatAdd += st.maxBattery * mult;
+      if (st.thrustPower) thrustPct += st.thrustPower * mult;
+      if (st.cargoWeightMitigation) weightMit += st.cargoWeightMitigation * mult;
+      if (st.ballastPower) ballastPct += st.ballastPower * mult;
+      if (st.sonarRadius) sonarAdd += st.sonarRadius * mult;
+      if (st.sonarCooldownMult) sonarCdMult *= Math.pow(st.sonarCooldownMult, Math.min(2, mult));
+      if (st.headlampRange) lampRangeAdd += st.headlampRange * mult;
+      if (st.headlampSpread) lampSpreadAdd += st.headlampSpread * mult;
+      if (st.weaponDamage) weapDmgAdd += st.weaponDamage * mult;
+      if (st.weaponCooldownMult) weapCdMult *= Math.pow(st.weaponCooldownMult, Math.min(2, mult));
+      if (st.voltaicChains) chains += Math.round(st.voltaicChains * mult);
+      if (st.magnetRadius) magAdd += st.magnetRadius * mult;
+      if (st.cargoCapacity) cargoAdd += st.cargoCapacity * mult;
+      if (st.droneCount) drones += Math.round(st.droneCount * Math.min(2, mult));
+      if (st.oreValueMult) oreValPct += st.oreValueMult * mult;
+      if (st.thermalResist) thermRes += st.thermalResist * mult;
+      if (st.hullRepairRate) repair += st.hullRepairRate * mult;
     };
 
-    for (const m of installedDefs) apply(m.stats);
+    // MK-I = 1.0x, MK-II Overcharged = 1.65x, MK-III Overcharged = 2.3x!
+    for (const [id, tier] of this.moduleTiers.entries()) {
+      const m = MODULE_MAP[id];
+      if (!m) continue;
+      const tierMult = tier === 3 ? 2.3 : tier === 2 ? 1.65 : 1.0;
+      apply(m.stats, tierMult);
+    }
     for (const s of synergies) {
-      if (s.tier > 0) apply(s.bonus);
+      if (s.tier > 0) apply(s.bonus, 1);
     }
 
     const oldMaxHull = this.maxHull;
@@ -533,6 +702,62 @@ export class DiveEngine {
     }
   }
 
+  private spawnRing(x: number, y: number, radius: number, maxRadius: number, color: string, isShockwave = false): void {
+    const r = this.sonarRingPool.acquire();
+    r.x = x;
+    r.y = y;
+    r.radius = radius;
+    r.maxRadius = maxRadius;
+    r.alpha = 1.0;
+    r.color = color;
+    r.isShockwave = isShockwave;
+  }
+
+  private spawnArc(x1: number, y1: number, x2: number, y2: number, life = 0.26): void {
+    const a = this.arcBoltPool.acquire();
+    a.x1 = x1;
+    a.y1 = y1;
+    a.x2 = x2;
+    a.y2 = y2;
+    a.life = life;
+  }
+
+  private spawnDrop(x: number, y: number, vx: number, vy: number, kind: DropOre['kind'], oreId?: OreId, life = 18): void {
+    const d = this.dropOrePool.acquire();
+    d.x = x;
+    d.y = y;
+    d.vx = vx;
+    d.vy = vy;
+    d.kind = kind;
+    d.oreId = oreId;
+    d.life = life;
+  }
+
+  private spawnProjectile(
+    fromPlayer: boolean,
+    x: number,
+    y: number,
+    vx: number,
+    vy: number,
+    damage: number,
+    life: number,
+    color: string,
+    voltaicChains = 0,
+    isCrit = false
+  ): void {
+    const p = this.projectilePool.acquire();
+    p.fromPlayer = fromPlayer;
+    p.x = x;
+    p.y = y;
+    p.vx = vx;
+    p.vy = vy;
+    p.damage = damage;
+    p.life = life;
+    p.color = color;
+    p.voltaicChains = voltaicChains;
+    p.isCrit = isCrit;
+  }
+
   public triggerSonar(): void {
     if (this.paused || this.sonarCd > 0) return;
     if (this.battery < 5) return;
@@ -541,26 +766,31 @@ export class DiveEngine {
     foleyAudio.playSonarPing();
     f7Bridge.impact('light');
 
-    this.sonarRings.push({
-      x: this.px,
-      y: this.py,
-      radius: 22,
-      maxRadius: this.sonarRadius,
-      alpha: 1.0,
-      color: '#34F4EC',
-    });
+    // Stratum 2 Twilight Basalt Acoustic Echo Resonance gives +30% Sonar reach!
+    const depthM = Math.max(0, (this.py - 54) / PIXELS_PER_METER);
+    const stratumIdx = getStratumForDepth(depthM).index;
+    const effectiveReach = stratumIdx === 2 ? this.sonarRadius * 1.3 : this.sonarRadius;
+
+    this.spawnRing(this.px, this.py, 22, effectiveReach, '#34F4EC', false);
 
     const sonicDmg = this.installedIds.some((id) => MODULE_MAP[id]?.tags.includes('Sonic-Pulse')) ? this.weaponDamage * 0.72 : 12;
-    for (const ent of this.entities) {
+    const nearby = this.spatialGrid.queryRadius(this.px, this.py, effectiveReach);
+    let vaultsFound = 0;
+    for (let i = 0; i < nearby.length; i++) {
+      const ent = nearby[i];
       if (!ent.alive) continue;
       const dist = Math.hypot(ent.x - this.px, ent.y - this.py);
-      if (dist <= this.sonarRadius) {
-        ent.revealedTimer = 9.5;
+      if (dist <= effectiveReach) {
+        ent.revealedTimer = 10.5;
+        if (ent.kind === 'cracked_wall') vaultsFound += 1;
         if (ent.kind === 'defense_turret' || ent.kind === 'drill_drone' || ent.kind === 'naval_mine') {
           ent.fireCooldown = Math.max(ent.fireCooldown, 2.4);
           this.damageEntity(ent, sonicDmg, false, false);
         }
       }
+    }
+    if (vaultsFound > 0) {
+      this.spawnParticle('text', this.px, this.py - 40, 0, -34, 13, 1.4, '#5CF8FF', `SECRET VAULT DETECTED!`);
     }
   }
 
@@ -571,38 +801,33 @@ export class DiveEngine {
     foleyAudio.playHarpoonFire(this.voltaicChains > 0);
     f7Bridge.impact('light');
 
-    // Fire directly toward our crisp Auto-Target Lock Reticle if locked!
     let fireAngle = this.aimAngle;
     if (this.lockedTargetId !== null) {
       const target = this.entities.find((e) => e.id === this.lockedTargetId && e.alive);
-      if (target) {
-        fireAngle = Math.atan2(target.y - this.py, target.x - this.px);
-      }
+      if (target) fireAngle = Math.atan2(target.y - this.py, target.x - this.px);
     }
 
-    const speed = 530;
+    const speed = 535;
     const isCrit = Math.random() < 0.16;
     const dmg = Math.round(this.weaponDamage * (isCrit ? 1.5 : 1.0));
     const muzzleX = this.px + Math.cos(fireAngle) * 28;
     const muzzleY = this.py + Math.sin(fireAngle) * 28;
 
-    this.projectiles.push({
-      active: true,
-      fromPlayer: true,
-      x: muzzleX,
-      y: muzzleY,
-      vx: Math.cos(fireAngle) * speed,
-      vy: Math.sin(fireAngle) * speed,
-      damage: dmg,
-      life: 1.15,
-      color: isCrit ? '#FFF078' : this.voltaicChains > 0 ? '#6CEEFF' : '#FFD358',
-      voltaicChains: this.voltaicChains,
-      isCrit,
-    });
+    this.spawnProjectile(
+      true,
+      muzzleX,
+      muzzleY,
+      Math.cos(fireAngle) * speed,
+      Math.sin(fireAngle) * speed,
+      dmg,
+      1.15,
+      isCrit ? '#FFF078' : this.voltaicChains > 0 ? '#6CEEFF' : '#FFD358',
+      this.voltaicChains,
+      isCrit
+    );
 
-    // Crisp muzzle flash burst + subtle recoil kick
-    this.pvx -= Math.cos(fireAngle) * 18;
-    this.pvy -= Math.sin(fireAngle) * 18;
+    this.pvx -= Math.cos(fireAngle) * 16;
+    this.pvy -= Math.sin(fireAngle) * 16;
     for (let k = 0; k < 5; k++) {
       const sp = fireAngle + (Math.random() - 0.5) * 0.65;
       this.spawnParticle('spark', muzzleX, muzzleY, Math.cos(sp) * 120, Math.sin(sp) * 120, 3.6, 0.18, '#FFF2A0');
@@ -619,14 +844,13 @@ export class DiveEngine {
     this.pvy = Math.min(this.pvy, -345 * this.ballastPower);
     foleyAudio.playBallastPurge();
     f7Bridge.impact('heavy');
-    this.sonarRings.push({ x: this.px, y: this.py, radius: 18, maxRadius: 125, alpha: 0.9, color: '#58F6FF' });
+    this.spawnRing(this.px, this.py, 18, 130, '#58F6FF', true);
 
-    // Deflect nearby incoming enemy bolts!
-    for (let i = this.projectiles.length - 1; i >= 0; i--) {
-      const pr = this.projectiles[i];
-      if (!pr.fromPlayer && Math.hypot(pr.x - this.px, pr.y - this.py) < 120) {
+    for (const pr of this.projectilePool.items) {
+      if (!pr.active || pr.fromPlayer) continue;
+      if (Math.hypot(pr.x - this.px, pr.y - this.py) < 125) {
         this.spawnParticle('spark', pr.x, pr.y, -pr.vx * 0.5, -pr.vy * 0.5, 5, 0.35, '#68F6FF');
-        this.projectiles.splice(i, 1);
+        pr.active = false;
       }
     }
 
@@ -644,12 +868,31 @@ export class DiveEngine {
     }
   }
 
+  /** Deployable Salvage Capsule (1x per Dive): banks 100% cargo immediately & sheds all weight to keep diving! */
+  public launchSalvageCapsule(): void {
+    if (this.paused || this.capsuleUsed || this.cargoValue <= 0) return;
+    this.capsuleUsed = true;
+    const banked = this.cargoValue;
+    this.runCredits += banked;
+    this.cargoValue = 0;
+    this.cargoKg = 0;
+    this.cargoChunks = [];
+    this.risingCapsule = { active: true, x: this.px, y: this.py - 28, vy: -260 };
+
+    foleyAudio.playBallastPurge();
+    foleyAudio.playVoiceCallout('vo_capsule', 3000);
+    f7Bridge.impact('heavy');
+    this.spawnRing(this.px, this.py - 24, 14, 115, '#FFE066', true);
+    this.spawnParticle('text', this.px, this.py - 42, 0, -45, 15, 1.8, '#FFE478', `CAPSULE SENT · +${banked} CR!`);
+  }
+
   public dockAtNearbyBeacon(): void {
     if (this.paused || this.nearBeaconId === null) return;
     const beacon = this.entities.find((e) => e.id === this.nearBeaconId && e.alive);
     if (!beacon) return;
 
     this.paused = true;
+    this.holdingFire = false;
     beacon.beaconUsed = true;
     this.beaconsDocked += 1;
     foleyAudio.playDockLatch();
@@ -675,26 +918,152 @@ export class DiveEngine {
     });
   }
 
-  public rollModuleChoices(stratumIndex: number, count: number, excludeIds: string[] = []): ModuleDef[] {
-    const owned = new Set([...this.installedIds, ...excludeIds]);
-    const pool = MODULE_CATALOG.filter((m) => !owned.has(m.id) && m.minStratum <= Math.min(5, stratumIndex + 1));
-    const fallbackPool = pool.length >= count ? pool : MODULE_CATALOG.filter((m) => !owned.has(m.id));
-    const picked: ModuleDef[] = [];
+  /** Mid-Dive Tactical Sunken Relay Pod Event (Non-Combat Engineering Choice) */
+  public openNearbyRelay(): void {
+    if (this.paused || this.nearRelayId === null) return;
+    const relay = this.entities.find((e) => e.id === this.nearRelayId && e.alive);
+    if (!relay || relay.relayUsed) return;
+
+    this.paused = true;
+    this.holdingFire = false;
+    relay.relayUsed = true;
+    foleyAudio.playDockLatch();
+    f7Bridge.impact('medium');
+
+    const depthM = Math.round(this.py / PIXELS_PER_METER);
+    const stratumIdx = getStratumForDepth(depthM).index;
+    this.callbacks.onRelayOpen({
+      relayId: relay.id,
+      depthM,
+      dataCredits: 155 + stratumIdx * 55,
+    });
+  }
+
+  public resolveRelayChoice(choice: 'data' | 'power'): void {
+    this.relaysActivated += 1;
+    const depthM = Math.round(this.py / PIXELS_PER_METER);
+    const stratumIdx = getStratumForDepth(depthM).index;
+    if (choice === 'data') {
+      const cr = 155 + stratumIdx * 55;
+      this.runCredits += cr;
+      this.runScrap += 6 + stratumIdx * 2;
+      // Also log an undiscovered random blueprint into Tech Log for Research Rank progress!
+      const unseen = MODULE_CATALOG.filter((m) => !this.save.discoveredModules.includes(m.id));
+      if (unseen.length > 0) {
+        const pick = unseen[Math.floor(Math.random() * unseen.length)];
+        this.callbacks.onDiscoverModule(pick.id);
+      }
+      foleyAudio.playCrystalCollect(4);
+      this.spawnParticle('text', this.px, this.py - 34, 0, -40, 14, 1.6, '#FFE478', `DATA CORE +${cr} CR +BLUEPRINT`);
+    } else {
+      this.oxygen = this.maxOxygen;
+      this.battery = this.maxBattery;
+      this.hull = Math.min(this.maxHull, this.hull + Math.round(this.maxHull * 0.42));
+      foleyAudio.playBallastPurge();
+      this.spawnParticle('text', this.px, this.py - 34, 0, -40, 14, 1.6, '#5BF0FF', `FULL O2 · FULL BAT · +42% HULL`);
+    }
+    this.paused = false;
+    this.lastTs = performance.now();
+    this.accumulator = 0;
+  }
+
+  private computeSynergyUnlockHint(mod: ModuleDef): string | null {
+    const hullDef = HULL_MAP[this.save.selectedHull] ?? HULL_MAP.hull_scout;
+    const uniqueDefs = Array.from(this.moduleTiers.keys())
+      .map((id) => MODULE_MAP[id])
+      .filter(Boolean);
+    if (this.moduleTiers.has(mod.id)) {
+      const nextT = Math.min(3, (this.moduleTiers.get(mod.id) ?? 1) + 1);
+      return `OVERCLOCK TO MK-${nextT === 3 ? 'III' : 'II'} (+65% POWER)`;
+    }
+    const before = computeActiveSynergies(uniqueDefs, hullDef.starterTag);
+    const after = computeActiveSynergies([...uniqueDefs, mod], hullDef.starterTag);
+    for (const a of after) {
+      const b = before.find((x) => x.tag === a.tag);
+      if (a.tier > (b?.tier ?? 0)) {
+        return `ACTIVATES ${SYNERGY_MAP[a.tag].code} TIER ★${a.tier}!`;
+      }
+    }
+    return null;
+  }
+
+  public rollModuleChoices(stratumIndex: number, count: number, excludeIds: string[] = []): BeaconDraftChoice[] {
+    const excluded = new Set(excludeIds);
+    const picked: BeaconDraftChoice[] = [];
+
+    // 1) Offer up to 1 Overclock Upgrade candidate (MK-II / MK-III) if player owns upgradeable modules!
+    const upgradeableIds = Array.from(this.moduleTiers.entries())
+      .filter(([id, tier]) => tier < 3 && !excluded.has(id))
+      .map(([id]) => id);
+    if (upgradeableIds.length > 0 && count >= 2 && Math.random() < 0.65) {
+      const pickId = upgradeableIds[Math.floor(Math.random() * upgradeableIds.length)];
+      const mod = MODULE_MAP[pickId];
+      if (mod) {
+        const nextTier = Math.min(3, (this.moduleTiers.get(pickId) ?? 1) + 1) as 2 | 3;
+        picked.push({
+          module: mod,
+          nextTier,
+          synergyUnlockHint: this.computeSynergyUnlockHint(mod),
+        });
+        excluded.add(pickId);
+      }
+    }
+
+    // 2) Fill remaining slots with fresh modules prioritizing stratum tier
+    const freshPool = MODULE_CATALOG.filter(
+      (m) => !this.moduleTiers.has(m.id) && !excluded.has(m.id) && m.minStratum <= Math.min(5, stratumIndex + 1)
+    );
+    const fallbackPool =
+      freshPool.length >= count - picked.length
+        ? freshPool
+        : MODULE_CATALOG.filter((m) => !this.moduleTiers.has(m.id) && !excluded.has(m.id));
     const copy = [...fallbackPool];
-    for (let i = 0; i < count && copy.length > 0; i++) {
+
+    while (picked.length < count && copy.length > 0) {
       const idx = Math.floor(Math.random() * copy.length);
-      picked.push(copy.splice(idx, 1)[0]);
+      const mod = copy.splice(idx, 1)[0];
+      picked.push({
+        module: mod,
+        nextTier: 1,
+        synergyUnlockHint: this.computeSynergyUnlockHint(mod),
+      });
     }
     return picked;
   }
 
   public installModuleAndResume(moduleId: string | null): void {
     if (moduleId && MODULE_MAP[moduleId]) {
-      this.installedIds.push(moduleId);
+      const curTier = this.moduleTiers.get(moduleId) ?? 0;
+      const nextTier = Math.min(3, curTier + 1);
+      this.moduleTiers.set(moduleId, nextTier);
+      if (!this.installedIds.includes(moduleId)) {
+        this.installedIds.push(moduleId);
+      }
       this.recomputeStats(false);
     }
+
+    // If finishing a Gauntlet intermission, launch the next Boss Wave!
+    if (this.mode === 'gauntlet' && this.gauntletWavePending) {
+      this.gauntletWavePending = false;
+      this.gauntletWaveIdx += 1;
+      const boss = this.worldGen.spawnGauntletWave(this.gauntletWaveIdx, this.entities);
+      this.py = boss.y - 165;
+      this.px = WORLD_WIDTH * 0.5;
+      this.pvy = 0;
+      this.pvx = 0;
+      this.maxDepthM = Math.max(this.maxDepthM, STRATA[Math.min(4, this.gauntletWaveIdx)].minDepthM + 220);
+      this.stratumBanner = {
+        index: this.gauntletWaveIdx + 1,
+        name: boss.bossName ?? 'GAUNTLET BOSS',
+        depthLabel: `WAVE ${this.gauntletWaveIdx + 1} / 5 · BOSS RUSH`,
+      };
+      this.stratumBannerTimer = 2.8;
+      foleyAudio.playVoiceCallout('vo_boss_alert', 4000);
+    }
+
     this.paused = false;
     this.lastTs = performance.now();
+    this.accumulator = 0;
   }
 
   public extractNow(reason = 'Clean Winch Extraction'): void {
@@ -729,6 +1098,7 @@ export class DiveEngine {
     this.pvy = -210;
     this.paused = false;
     this.lastTs = performance.now();
+    this.accumulator = 0;
     foleyAudio.playBallastPurge();
     f7Bridge.impact('heavy');
   }
@@ -736,7 +1106,6 @@ export class DiveEngine {
   public finalizeFailure(reason: string): void {
     this.running = false;
     cancelAnimationFrame(this.rafId);
-    // Fair Extraction Economy: 100% of Beacon-banked credits + 45% of carried cargo recovered via emergency winch!
     const recoveredCredits = Math.round(this.runCredits + this.cargoValue * 0.45);
     const scrap = this.runScrap + Math.max(3, Math.floor(this.oresMined * 0.4));
     this.callbacks.onRunEnd({
@@ -761,10 +1130,14 @@ export class DiveEngine {
       turretsDisabled: this.turretsDisabled,
       beaconsDocked: this.beaconsDocked,
       cratesBroken: this.cratesBroken,
+      vaultsBreached: this.vaultsBreached,
+      relaysActivated: this.relaysActivated,
+      gauntletWavesCleared: this.mode === 'gauntlet' ? this.bossesDestroyed : 0,
       installedModules: [...this.installedIds],
     };
   }
 
+  /** Fixed-Timestep 60Hz Accumulator Loop + Opt-In 30 FPS Battery Saver Render Cadence */
   private loop = (ts: number) => {
     if (!this.running) return;
     const rawDt = Math.min(0.05, Math.max(0.001, (ts - this.lastTs) / 1000));
@@ -779,14 +1152,25 @@ export class DiveEngine {
     }
 
     if (!this.paused) {
-      if (this.hitStopTimer > 0) {
-        this.hitStopTimer = Math.max(0, this.hitStopTimer - rawDt);
-        this.screenShake = Math.max(0, this.screenShake - rawDt * 14);
-      } else {
-        this.stepSimulation(rawDt);
+      this.accumulator += rawDt;
+      let subSteps = 0;
+      while (this.accumulator >= FIXED_DT && subSteps < 3) {
+        this.accumulator -= FIXED_DT;
+        subSteps += 1;
+        if (this.hitStopTimer > 0) {
+          this.hitStopTimer = Math.max(0, this.hitStopTimer - FIXED_DT);
+          this.screenShake = Math.max(0, this.screenShake - FIXED_DT * 14);
+        } else {
+          this.stepSimulation(FIXED_DT);
+        }
       }
     }
-    this.renderFrame();
+
+    this.renderFrameCounter += 1;
+    const eco30 = this.save.settings.fpsMode === '30';
+    if (!eco30 || this.renderFrameCounter % 2 === 0) {
+      this.renderFrame();
+    }
 
     this.hudEmitAccum += rawDt;
     if (this.hudEmitAccum >= 0.066) {
@@ -808,6 +1192,8 @@ export class DiveEngine {
     this.invulnTimer = Math.max(0, this.invulnTimer - dt);
     this.screenShake = Math.max(0, this.screenShake - dt * 26);
     this.playerHitFlash = Math.max(0, this.playerHitFlash - dt * 4);
+    if (this.splashdownTimer > 0) this.splashdownTimer = Math.max(0, this.splashdownTimer - dt);
+
     if (this.stratumBannerTimer > 0) {
       this.stratumBannerTimer = Math.max(0, this.stratumBannerTimer - dt);
       if (this.stratumBannerTimer <= 0) this.stratumBanner = null;
@@ -817,8 +1203,16 @@ export class DiveEngine {
       if (this.miningComboTimer <= 0) this.miningCombo = 0;
     }
 
-    // Hold-to-fire smooth rapid harpoon cadence!
-    if (this.holdingFire && this.weaponCd <= 0) {
+    // Rising Salvage Capsule animation
+    if (this.risingCapsule.active) {
+      this.risingCapsule.y += this.risingCapsule.vy * dt;
+      if (Math.random() < dt * 28) {
+        this.spawnParticle('bubble', this.risingCapsule.x + (Math.random() - 0.5) * 14, this.risingCapsule.y + 16, 0, 20, 4, 0.5, '#FFE88A');
+      }
+      if (this.risingCapsule.y < this.camY - 90) this.risingCapsule.active = false;
+    }
+
+    if (this.holdingFire && this.weaponCd <= 0 && this.splashdownTimer <= 0.2) {
       this.triggerDrillHarpoon();
     }
 
@@ -846,20 +1240,30 @@ export class DiveEngine {
       iy /= iLen;
     }
 
-    // 2) Hydrostatic Buoyancy & Real Cargo Weight Physics
+    // 2) Hydrostatic Buoyancy, Real Cargo Weight & Stratum Signature Mechanics
+    const depthM = Math.max(0, (this.py - 54) / PIXELS_PER_METER);
+    const stratum = this.mode === 'gauntlet' ? STRATA[Math.min(4, this.gauntletWaveIdx)] : getStratumForDepth(depthM);
+
     const effectiveCargoRatio = (this.cargoKg / Math.max(20, this.maxCargoKg)) * (1 - this.cargoWeightMitigation);
     const gravityPull = 20 + effectiveCargoRatio * 96;
     const thrustAccel = 515 * this.thrustPower * (1 - effectiveCargoRatio * 0.32);
 
     const climbingLoad = iy < -0.2 ? Math.abs(iy) * (1 + effectiveCargoRatio * 1.35) : 0;
     const batteryDrain = climbingLoad * 2.0;
-    const batteryRegen = this.py < 180 ? 20 : 1.6 + (this.inThermalPlume && this.thermalResist > 0.2 ? 14 * this.thermalResist : 0);
+    const batteryRegen =
+      this.py < 180 ? 20 : 1.8 + (this.inThermalPlume && this.thermalResist > 0.2 ? 18 * this.thermalResist : 0);
     this.battery = Math.max(0, Math.min(this.maxBattery, this.battery + (batteryRegen - batteryDrain) * dt));
     const lowPowerMult = this.battery < 4 ? 0.58 : 1.0;
 
     let ax = ix * thrustAccel * lowPowerMult;
     let ay = iy * thrustAccel * lowPowerMult + gravityPull;
     if (this.ballastBoostTimer > 0) ay -= 415 * this.ballastPower;
+
+    // Stratum 1 Cross-Current Drift (gentle horizontal rhythmic ocean flow!)
+    if (this.mode !== 'gauntlet' && stratum.index === 1 && depthM > 25) {
+      const currentForce = Math.sin(this.elapsedSec * 0.7 + this.py * 0.004) * 34;
+      ax += currentForce;
+    }
 
     this.pvx += ax * dt;
     this.pvy += ay * dt;
@@ -870,7 +1274,10 @@ export class DiveEngine {
     this.py += this.pvy * dt;
 
     this.px = Math.max(40, Math.min(WORLD_WIDTH - 40, this.px));
-    if (this.py < 54) {
+    if (this.mode === 'gauntlet') {
+      const arenaY = 340 + this.gauntletWaveIdx * 420;
+      this.py = Math.max(arenaY - 260, Math.min(arenaY + 250, this.py));
+    } else if (this.py < 54 && this.splashdownTimer <= 0) {
       this.py = 54;
       if (this.pvy < 0) this.pvy = 0;
       if (this.maxDepthM >= 55 && (this.oresMined > 0 || this.runCredits > 0)) {
@@ -889,41 +1296,41 @@ export class DiveEngine {
     const targetTilt = Math.max(-0.32, Math.min(0.32, this.pvx * 0.0014));
     this.visualTilt += (targetTilt - this.visualTilt) * Math.min(1, dt * 8);
 
-    const depthM = Math.max(0, (this.py - 54) / PIXELS_PER_METER);
-    if (depthM > this.maxDepthM) this.maxDepthM = depthM;
-    const stratum = getStratumForDepth(depthM);
-
-    if (stratum.index !== this.lastStratumIdx) {
-      this.lastStratumIdx = stratum.index;
-      this.stratumBanner = {
-        index: stratum.index,
-        name: stratum.name,
-        depthLabel: stratum.index < 5 ? `${stratum.minDepthM}m – ${stratum.maxDepthM}m` : `${stratum.minDepthM}m+ HADAL`,
-      };
-      this.stratumBannerTimer = 3.0;
-      foleyAudio.playStratumCross();
-      f7Bridge.impact('medium');
+    if (this.mode !== 'gauntlet') {
+      if (depthM > this.maxDepthM) this.maxDepthM = depthM;
+      if (stratum.index !== this.lastStratumIdx) {
+        this.lastStratumIdx = stratum.index;
+        this.stratumBanner = {
+          index: stratum.index,
+          name: stratum.name,
+          depthLabel: stratum.index < 5 ? `${stratum.minDepthM}m – ${stratum.maxDepthM}m` : `${stratum.minDepthM}m+ HADAL`,
+        };
+        this.stratumBannerTimer = 3.0;
+        foleyAudio.playStratumCross();
+        f7Bridge.impact('medium');
+      }
     }
 
-    const pressureRatio = depthM / Math.max(100, this.pressureRatingM);
+    const pressureRatio = this.mode === 'gauntlet' ? 0.45 : depthM / Math.max(100, this.pressureRatingM);
+    this.crushOverclock = pressureRatio > 1.0;
+
     const ascO2Mult = 1 + (this.save.selectedAscension - 1) * 0.04;
-    if (depthM < 12) {
+    if (this.mode !== 'gauntlet' && depthM < 12) {
       this.oxygen = Math.min(this.maxOxygen, this.oxygen + 30 * dt);
     } else {
-      this.oxygen = Math.max(0, this.oxygen - 0.95 * ascO2Mult * dt);
+      this.oxygen = Math.max(0, this.oxygen - (this.mode === 'gauntlet' ? 0.45 : 0.95) * ascO2Mult * dt);
     }
 
     if (this.hullRepairRate > 0 && this.hull < this.maxHull) {
       this.hull = Math.min(this.maxHull, this.hull + this.hullRepairRate * dt);
     }
     if (pressureRatio > 1.0) {
-      const crushDps = (pressureRatio - 1.0) * (14 + this.save.selectedAscension * 1.6);
+      const crushDps = (pressureRatio - 1.0) * (13 + this.save.selectedAscension * 1.5);
       this.hull -= crushDps * dt;
       foleyAudio.playVoiceCallout('vo_crush_warning', 14000);
       if (Math.random() < dt * 3.5) this.screenShake = Math.max(this.screenShake, 3.0);
     }
 
-    // Active thruster bubble trail opposite steering direction
     const speed = Math.hypot(this.pvx, this.pvy);
     if (speed > 40 && Math.random() < dt * 22) {
       this.spawnParticle(
@@ -941,11 +1348,14 @@ export class DiveEngine {
 
     this.worldGen.ensureChunksAround(this.py, this.entities);
 
-    // Periodic Telegraphed Seismic Rockslides (140m+)
-    if (depthM >= 140) {
+    // Rebuild 2D Spatial Hash Grid for O(1) proximity & collision checks!
+    this.spatialGrid.rebuild(this.entities, this.camY - 260, this.camY + this.viewH + 260);
+
+    // Periodic Telegraphed Seismic Rockslides (140m+ outside Gauntlet)
+    if (this.mode !== 'gauntlet' && depthM >= 140) {
       this.rockslideSpawnTimer -= dt * (1 + (stratum.index - 1) * 0.14 + (this.save.selectedAscension - 1) * 0.04);
       if (this.rockslideSpawnTimer <= 0) {
-        this.rockslideSpawnTimer = 7.2 + Math.random() * 3.8;
+        this.rockslideSpawnTimer = 7.4 + Math.random() * 3.8;
         const dropX = Math.max(70, Math.min(WORLD_WIDTH - 70, this.px + (Math.random() - 0.5) * 160));
         this.rockslideWarnings.push({ x: dropX, timer: 1.05, maxTimer: 1.05 });
         foleyAudio.playHullCreak(0.42);
@@ -982,25 +1392,38 @@ export class DiveEngine {
 
     this.stepHelperDrones(dt);
 
-    // 3) Auto-Target Lock-On Scanner (selects nearest threat within 355px!)
+    // 3) Auto-Target Lock-On Scanner (prioritizes Boss Hardpoints, Threats & Cracked Walls via Spatial Grid!)
     let bestTargetId: number | null = null;
-    let bestTargetDist = 355;
-    for (const e of this.entities) {
+    let bestTargetScore = 365;
+    const scanNearby = this.spatialGrid.queryRadius(this.px, this.py, 360);
+    for (let i = 0; i < scanNearby.length; i++) {
+      const e = scanNearby[i];
       if (!e.alive) continue;
-      if (e.kind !== 'naval_mine' && e.kind !== 'defense_turret' && e.kind !== 'drill_drone' && e.kind !== 'boss' && e.kind !== 'rockslide') continue;
+      if (
+        e.kind !== 'naval_mine' &&
+        e.kind !== 'defense_turret' &&
+        e.kind !== 'drill_drone' &&
+        e.kind !== 'boss' &&
+        e.kind !== 'boss_hardpoint' &&
+        e.kind !== 'rockslide'
+      ) {
+        continue;
+      }
       const d = Math.hypot(e.x - this.px, e.y - this.py);
-      if (d < bestTargetDist) {
-        bestTargetDist = d;
+      const priorityBias = e.kind === 'boss_hardpoint' ? -45 : 0;
+      if (d + priorityBias < bestTargetScore) {
+        bestTargetScore = d + priorityBias;
         bestTargetId = e.id;
       }
     }
     this.lockedTargetId = bestTargetId;
 
-    // 4) Step World Entities, Drilling & Fair Skill-Based Combat AI
+    // 4) Step World Entities, Stratum Mechanics, Boss Hardpoints & Drilling
     this.inThermalPlume = false;
     this.nearBeaconId = null;
+    this.nearRelayId = null;
     this.isDrilling = false;
-    const drillDps = 60 * this.drillPower * (this.drillSurgeTimer > 0 ? 1.55 : 1.0);
+    const drillDps = 62 * this.drillPower * (this.drillSurgeTimer > 0 ? 1.55 : 1.0);
     const drillTipX = this.px + Math.cos(this.aimAngle) * 24;
     const drillTipY = this.py + Math.sin(this.aimAngle) * 24;
 
@@ -1023,6 +1446,18 @@ export class DiveEngine {
       if (e.kind === 'docking_beacon') {
         if (dist < e.radius + 48 && !e.beaconUsed) this.nearBeaconId = e.id;
         continue;
+      }
+
+      if (e.kind === 'relay_pod') {
+        if (dist < e.radius + 46 && !e.relayUsed) this.nearRelayId = e.id;
+        continue;
+      }
+
+      // Stratum 3 Magnetic Steel Bulkheads subtly tug heavy-cargo submersibles!
+      if (e.kind === 'sunken_hull' && dist < 170 && dist > 30 && this.cargoKg > 10) {
+        const pull = (this.cargoKg / Math.max(25, this.maxCargoKg)) * 52;
+        this.pvx += (dx / dist) * pull * dt;
+        this.pvy += (dy / dist) * pull * dt;
       }
 
       if (e.kind === 'thermal_vent') {
@@ -1052,7 +1487,27 @@ export class DiveEngine {
         continue;
       }
 
-      // 1) Naval Contact Mine with Armed Proximity Fuse (`0.65s` fair dodge window + Chain-Blast!)
+      // Boss Destructible Armored Hardpoints tethered to Parent Boss!
+      if (e.kind === 'boss_hardpoint') {
+        const parent = this.entities.find((b) => b.id === e.parentBossId && b.alive);
+        if (!parent) {
+          e.alive = false;
+          continue;
+        }
+        const slot = e.hardpointSlot ?? 1;
+        e.x = parent.x + slot * 64 + Math.cos(e.phaseTimer * 2.2) * 5;
+        e.y = parent.y + 8 + Math.sin(e.phaseTimer * 2.2) * 9;
+        e.rotation += slot * 1.4 * dt;
+        e.fireCooldown -= dt;
+        const pbs = this.bossState.get(parent.id);
+        if (dist < 380 && e.fireCooldown <= 0 && pbs?.mode !== 'vulnerable') {
+          e.fireCooldown = Math.max(1.6, 2.7 - e.stratumIndex * 0.16);
+          const ang = Math.atan2(this.py - e.y, this.px - e.x);
+          this.spawnProjectile(false, e.x, e.y, Math.cos(ang) * 195, Math.sin(ang) * 195, 10 + e.stratumIndex * 2, 2.2, '#FF8C36');
+        }
+        continue;
+      }
+
       if (e.kind === 'naval_mine') {
         e.x = e.originX + Math.sin(e.phaseTimer * 1.3) * 18;
         e.y = e.originY + Math.cos(e.phaseTimer * 0.9) * 8;
@@ -1071,9 +1526,7 @@ export class DiveEngine {
           this.mineFuse.set(e.id, 0.65);
           foleyAudio.playRatchetTick();
         }
-      }
-      // 2) Autonomous Defense Turret (0.75s laser sightline telegraph -> 2-shot aimed volley)
-      else if (e.kind === 'defense_turret') {
+      } else if (e.kind === 'defense_turret') {
         if (e.fireCooldown > 0.25) {
           e.rotation = Math.atan2(this.py - e.y, this.px - e.x) - Math.PI * 0.5;
         }
@@ -1082,23 +1535,19 @@ export class DiveEngine {
           e.fireCooldown = Math.max(1.35, 2.55 - e.stratumIndex * 0.16);
           const ang = e.rotation + Math.PI * 0.5;
           for (const offset of [-0.09, 0.09]) {
-            this.projectiles.push({
-              active: true,
-              fromPlayer: false,
-              x: e.x + Math.cos(ang + offset) * 24,
-              y: e.y + Math.sin(ang + offset) * 24,
-              vx: Math.cos(ang + offset) * 210,
-              vy: Math.sin(ang + offset) * 210,
-              damage: 12 + e.stratumIndex * 3,
-              life: 2.2,
-              color: '#FF7036',
-              voltaicChains: 0,
-            });
+            this.spawnProjectile(
+              false,
+              e.x + Math.cos(ang + offset) * 24,
+              e.y + Math.sin(ang + offset) * 24,
+              Math.cos(ang + offset) * 210,
+              Math.sin(ang + offset) * 210,
+              12 + e.stratumIndex * 3,
+              2.2,
+              '#FF7036'
+            );
           }
         }
-      }
-      // 3) Rogue Derelict Drill-Drone (Patrol -> 0.6s Amber Charge -> Fast Lunge -> 1.1s Overheat Vulnerable!)
-      else if (e.kind === 'drill_drone') {
+      } else if (e.kind === 'drill_drone') {
         let ds = this.droneState.get(e.id);
         if (!ds) {
           ds = { mode: 'patrol', timer: 1.6, lx: 0, ly: 0 };
@@ -1132,7 +1581,6 @@ export class DiveEngine {
             e.originY = e.y;
           }
         } else {
-          // Overheated stall — player can punish for +50% damage!
           if (ds.timer <= 0) {
             ds.mode = 'patrol';
             ds.timer = 1.8;
@@ -1143,10 +1591,8 @@ export class DiveEngine {
           this.pvx += ((this.px - e.x) / Math.max(1, dist)) * 185;
           this.pvy += ((this.py - e.y) / Math.max(1, dist)) * 185;
         }
-      }
-      // 4) Colossal Multi-Phase Stratum Boss (Sweep -> Spiral -> Charge -> 1.8s VULNERABLE 1.5x Window!)
-      else if (e.kind === 'boss') {
-        if (dist < 430 && !this.announcedBossIds.has(e.id)) {
+      } else if (e.kind === 'boss') {
+        if (dist < 440 && !this.announcedBossIds.has(e.id)) {
           this.announcedBossIds.add(e.id);
           foleyAudio.playVoiceCallout('vo_boss_alert', 12000);
           this.screenShake = Math.max(this.screenShake, 7);
@@ -1156,17 +1602,18 @@ export class DiveEngine {
           bs = { phase: 1, mode: 'sweep', timer: 3.4, spiralAng: 0 };
           this.bossState.set(e.id, bs);
         }
+        const livePods = this.entities.filter((p) => p.alive && p.kind === 'boss_hardpoint' && p.parentBossId === e.id).length;
+
         if (bs.phase === 1 && e.hp < e.maxHp * 0.55) {
           bs.phase = 2;
           bs.mode = 'spiral';
           bs.timer = 3.2;
           this.screenShake = Math.max(this.screenShake, 10);
-          this.sonarRings.push({ x: e.x, y: e.y, radius: 24, maxRadius: 240, alpha: 1, color: '#FF6A28' });
+          this.spawnRing(e.x, e.y, 24, 240, '#FF6A28', true);
           this.spawnParticle('text', e.x, e.y - 46, 0, -32, 16, 1.5, '#FF8C36', 'PHASE 2 OVERDRIVE!');
         }
         bs.timer -= dt;
         if (bs.mode === 'vulnerable') {
-          // Reactor venting heat — stops shooting & takes 1.5x CRIT damage!
           if (Math.random() < dt * 16) {
             this.spawnParticle('bubble', e.x + (Math.random() - 0.5) * 60, e.y, 0, -90, 6, 0.55, '#68F6FF');
           }
@@ -1178,23 +1625,22 @@ export class DiveEngine {
           e.x += e.vx * 0.65 * dt;
           if (e.x < 105 || e.x > WORLD_WIDTH - 105) e.vx *= -1;
           e.fireCooldown -= dt;
-          if (dist < 420 && e.fireCooldown <= 0) {
-            e.fireCooldown = 0.42;
+          if (dist < 430 && e.fireCooldown <= 0) {
+            e.fireCooldown = livePods === 0 ? 0.55 : 0.42;
             bs.spiralAng += 0.48;
-            for (let k = 0; k < 4; k++) {
-              const ang = bs.spiralAng + k * (Math.PI * 0.5);
-              this.projectiles.push({
-                active: true,
-                fromPlayer: false,
-                x: e.x + Math.cos(ang) * 44,
-                y: e.y + Math.sin(ang) * 44,
-                vx: Math.cos(ang) * 185,
-                vy: Math.sin(ang) * 185,
-                damage: 13 + e.stratumIndex * 3,
-                life: 2.6,
-                color: '#FF5228',
-                voltaicChains: 0,
-              });
+            const arms = livePods === 0 ? 3 : 4;
+            for (let k = 0; k < arms; k++) {
+              const ang = bs.spiralAng + (k * Math.PI * 2) / arms;
+              this.spawnProjectile(
+                false,
+                e.x + Math.cos(ang) * 44,
+                e.y + Math.sin(ang) * 44,
+                Math.cos(ang) * 185,
+                Math.sin(ang) * 185,
+                13 + e.stratumIndex * 3,
+                2.6,
+                '#FF5228'
+              );
             }
           }
           if (bs.timer <= 0) {
@@ -1207,37 +1653,35 @@ export class DiveEngine {
           e.y = e.originY + Math.sin(e.phaseTimer * 3.5) * 38;
           if (bs.timer <= 0) {
             bs.mode = 'vulnerable';
-            bs.timer = 1.85;
+            bs.timer = 1.9;
             this.spawnParticle('text', e.x, e.y - 44, 0, -28, 15, 1.3, '#58F6FF', 'OVERHEATED · 1.5x DMG!');
           }
         } else {
-          // Sweep burst phase
           e.x += e.vx * dt;
           if (e.x < 96 || e.x > WORLD_WIDTH - 96) e.vx *= -1;
           e.y = e.originY + Math.sin(e.phaseTimer * 1.4) * 26;
           e.fireCooldown -= dt;
-          if (dist < 400 && e.fireCooldown <= 0) {
-            e.fireCooldown = Math.max(1.1, 1.85 - e.stratumIndex * 0.12);
+          if (dist < 410 && e.fireCooldown <= 0) {
+            e.fireCooldown = Math.max(1.15, 1.85 - e.stratumIndex * 0.12);
             const baseAng = Math.atan2(this.py - e.y, this.px - e.x);
-            for (const spread of [-0.28, 0, 0.28]) {
+            const spreads = livePods === 0 ? [-0.20, 0.20] : [-0.28, 0, 0.28];
+            for (const spread of spreads) {
               const ang = baseAng + spread;
-              this.projectiles.push({
-                active: true,
-                fromPlayer: false,
-                x: e.x + Math.cos(ang) * 44,
-                y: e.y + Math.sin(ang) * 44,
-                vx: Math.cos(ang) * 215,
-                vy: Math.sin(ang) * 215,
-                damage: 14 + e.stratumIndex * 3,
-                life: 2.4,
-                color: '#FF6C2E',
-                voltaicChains: 0,
-              });
+              this.spawnProjectile(
+                false,
+                e.x + Math.cos(ang) * 44,
+                e.y + Math.sin(ang) * 44,
+                Math.cos(ang) * 215,
+                Math.sin(ang) * 215,
+                14 + e.stratumIndex * 3,
+                2.4,
+                '#FF6C2E'
+              );
             }
           }
           if (bs.timer <= 0) {
             bs.mode = bs.phase === 2 ? 'spiral' : 'vulnerable';
-            bs.timer = bs.phase === 2 ? 3.0 : 1.75;
+            bs.timer = bs.phase === 2 ? 3.0 : 1.8;
           }
         }
         if (dist < e.radius + 26) {
@@ -1246,16 +1690,22 @@ export class DiveEngine {
         }
       }
 
-      // Excavation / Drilling contact
-      if (e.kind === 'rock' || e.kind === 'ore' || e.kind === 'sunken_hull' || e.kind === 'salvage_crate') {
+      // Excavation / Drilling Contact (now includes Destructible Cracked Secret Vault Walls!)
+      if (
+        e.kind === 'rock' ||
+        e.kind === 'cracked_wall' ||
+        e.kind === 'ore' ||
+        e.kind === 'sunken_hull' ||
+        e.kind === 'salvage_crate'
+      ) {
         const dTip = Math.hypot(e.x - drillTipX, e.y - drillTipY);
         if (dTip < e.radius + this.drillRadius * 0.62) {
           this.isDrilling = true;
           this.damageEntity(e, drillDps * dt, true, false);
-          foleyAudio.playDrillTick(e.kind === 'ore' || e.kind === 'salvage_crate');
+          foleyAudio.playDrillTick(e.kind === 'ore' || e.kind === 'salvage_crate' || e.kind === 'cracked_wall');
           this.screenShake = Math.max(this.screenShake, 1.2);
           if (Math.random() < dt * 28) {
-            const col = e.oreId ? ORE_MAP[e.oreId].colorHex : e.kind === 'salvage_crate' ? '#FFD447' : '#B8D4DC';
+            const col = e.oreId ? ORE_MAP[e.oreId].colorHex : e.kind === 'cracked_wall' ? '#5CF8FF' : '#B8D4DC';
             this.spawnParticle('spark', (this.px + e.x) * 0.5, (this.py + e.y) * 0.5, (Math.random() - 0.5) * 185, (Math.random() - 0.5) * 185, 4.0, 0.36, col);
           }
         }
@@ -1272,62 +1722,63 @@ export class DiveEngine {
       }
     }
 
-    // 5) Step Projectiles (with Shield Deflection & Crisp Floating Damage Numbers!)
-    for (let i = this.projectiles.length - 1; i >= 0; i--) {
-      const pr = this.projectiles[i];
+    // 5) Step Pooled Projectiles with Spatial Hash Grid Lookups!
+    for (const pr of this.projectilePool.items) {
+      if (!pr.active) continue;
       pr.x += pr.vx * dt;
       pr.y += pr.vy * dt;
       pr.life -= dt;
       if (pr.life <= 0 || pr.x < 0 || pr.x > WORLD_WIDTH) {
-        this.projectiles.splice(i, 1);
+        pr.active = false;
         continue;
       }
       if (pr.fromPlayer) {
-        let hit = false;
-        for (const e of this.entities) {
-          if (!e.alive || e.kind === 'docking_beacon' || e.kind === 'thermal_vent') continue;
+        const candidates = this.spatialGrid.queryRadius(pr.x, pr.y, 64);
+        for (let c = 0; c < candidates.length; c++) {
+          const e = candidates[c];
+          if (!e.alive || e.kind === 'docking_beacon' || e.kind === 'thermal_vent' || e.kind === 'relay_pod') continue;
           if (Math.hypot(e.x - pr.x, e.y - pr.y) < e.radius + 11) {
             let finalDmg = pr.damage;
-            let crit = Boolean(pr.isCrit);
-            // Punish Overheated Drones & Vulnerable Boss Phase for 1.5x CRIT!
+            let crit = pr.isCrit;
             if (e.kind === 'boss' && this.bossState.get(e.id)?.mode === 'vulnerable') {
               finalDmg = Math.round(finalDmg * 1.5);
               crit = true;
             } else if (e.kind === 'drill_drone' && this.droneState.get(e.id)?.mode === 'overheat') {
               finalDmg = Math.round(finalDmg * 1.5);
               crit = true;
+            } else if (e.kind === 'boss_hardpoint') {
+              crit = true;
             }
             this.damageEntity(e, finalDmg, false, crit);
             if (pr.voltaicChains > 0) this.triggerVoltaicChain(e, finalDmg * 0.68, pr.voltaicChains);
-            hit = true;
+            pr.active = false;
             break;
           }
         }
-        if (hit) this.projectiles.splice(i, 1);
       } else {
         const dPlayer = Math.hypot(this.px - pr.x, this.py - pr.y);
-        if (this.shieldTimer > 0 && dPlayer < 46) {
+        if (this.shieldTimer > 0 && dPlayer < 48) {
           this.spawnParticle('spark', pr.x, pr.y, -pr.vx * 0.6, -pr.vy * 0.6, 5, 0.35, '#58F6FF');
           this.spawnParticle('text', pr.x, pr.y - 12, 0, -34, 12, 0.65, '#68F6FF', 'DEFLECT!');
-          this.projectiles.splice(i, 1);
+          pr.active = false;
         } else if (dPlayer < 24) {
           this.applyPlayerDamage(pr.damage, true);
-          this.projectiles.splice(i, 1);
+          pr.active = false;
         }
       }
     }
 
-    // 6) Step Dropped Ores + Combat Sustainability Pickups (Hull Repair Orb / O2 Canister)
-    for (let i = this.dropOres.length - 1; i >= 0; i--) {
-      const o = this.dropOres[i];
+    // 6) Step Pooled Dropped Ores & Pickups
+    for (const o of this.dropOrePool.items) {
+      if (!o.active) continue;
       o.life -= dt;
       o.vx *= Math.exp(-3.4 * dt);
       o.vy = (o.vy + 24 * dt) * Math.exp(-2.8 * dt);
       const dx = this.px - o.x;
       const dy = this.py - o.y;
       const d = Math.hypot(dx, dy);
-      if (d < this.magnetRadius + (o.kind !== 'ore' ? 40 : 0)) {
-        const pull = 400 * (1 - d / (this.magnetRadius + 60)) + 150;
+      if (d < this.magnetRadius + (o.kind !== 'ore' ? 42 : 0)) {
+        const pull = 405 * (1 - d / (this.magnetRadius + 62)) + 150;
         o.vx += (dx / Math.max(1, d)) * pull * dt * 6;
         o.vy += (dy / Math.max(1, d)) * pull * dt * 6;
       }
@@ -1345,25 +1796,25 @@ export class DiveEngine {
           foleyAudio.playBubblePop(1.0);
           this.spawnParticle('text', this.px, this.py - 32, 0, -40, 14, 1.0, '#5BF0FF', '+20s O2');
         }
-        this.dropOres.splice(i, 1);
+        o.active = false;
       } else if (o.life <= 0) {
-        this.dropOres.splice(i, 1);
+        o.active = false;
       }
     }
 
-    // 7) Rings, Arcs & Particles
-    for (let i = this.sonarRings.length - 1; i >= 0; i--) {
-      const r = this.sonarRings[i];
-      r.radius += (r.maxRadius / 0.56) * dt;
+    // 7) Step Pooled Rings, Arcs & Particles
+    for (const r of this.sonarRingPool.items) {
+      if (!r.active) continue;
+      r.radius += (r.maxRadius / (r.isShockwave ? 0.42 : 0.56)) * dt;
       r.alpha = Math.max(0, 1 - r.radius / r.maxRadius);
-      if (r.radius >= r.maxRadius) this.sonarRings.splice(i, 1);
+      if (r.radius >= r.maxRadius) r.active = false;
     }
-    for (let i = this.arcBolts.length - 1; i >= 0; i--) {
-      this.arcBolts[i].life -= dt;
-      if (this.arcBolts[i].life <= 0) this.arcBolts.splice(i, 1);
+    for (const a of this.arcBoltPool.items) {
+      if (!a.active) continue;
+      a.life -= dt;
+      if (a.life <= 0) a.active = false;
     }
-    for (let i = 0; i < this.particles.length; i++) {
-      const p = this.particles[i];
+    for (const p of this.particlePool.items) {
       if (!p.active) continue;
       p.life -= dt;
       if (p.life <= 0) {
@@ -1372,7 +1823,7 @@ export class DiveEngine {
       }
       p.x += p.vx * dt;
       p.y += p.vy * dt;
-      if (p.kind === 'bubble') p.x += Math.sin(this.elapsedSec * 6 + i) * 16 * dt;
+      if (p.kind === 'bubble') p.x += Math.sin(this.elapsedSec * 6 + p.size) * 16 * dt;
     }
 
     // 8) Smooth Vertical Camera
@@ -1385,6 +1836,7 @@ export class DiveEngine {
       const reason = this.hull <= 0 ? 'Hull Pressure Integrity Breached' : 'Oxygen Reserves Depleted';
       if (!this.emergencySealUsed) {
         this.paused = true;
+        this.holdingFire = false;
         this.callbacks.onEmergencyOffer(reason);
       } else {
         this.finalizeFailure(reason);
@@ -1393,11 +1845,13 @@ export class DiveEngine {
   }
 
   private triggerMineChainBlast(mine: WorldEntity): void {
-    this.sonarRings.push({ x: mine.x, y: mine.y, radius: 14, maxRadius: 126, alpha: 0.95, color: '#FF7B2E' });
-    for (const other of this.entities) {
+    this.spawnRing(mine.x, mine.y, 14, 130, '#FF7B2E', true);
+    const nearby = this.spatialGrid.queryRadius(mine.x, mine.y, 130);
+    for (let i = 0; i < nearby.length; i++) {
+      const other = nearby[i];
       if (!other.alive || other.id === mine.id) continue;
-      if (other.kind === 'docking_beacon' || other.kind === 'thermal_vent') continue;
-      if (Math.hypot(other.x - mine.x, other.y - mine.y) < 126) {
+      if (other.kind === 'docking_beacon' || other.kind === 'thermal_vent' || other.kind === 'relay_pod') continue;
+      if (Math.hypot(other.x - mine.x, other.y - mine.y) < 130) {
         this.damageEntity(other, 48 + mine.stratumIndex * 18, false, true);
       }
     }
@@ -1408,13 +1862,24 @@ export class DiveEngine {
     if (this.droneCount <= 0) return;
     this.droneShotTimer -= dt;
     if (this.droneShotTimer <= 0) {
-      this.droneShotTimer = 1.0;
-      for (const e of this.entities) {
+      this.droneShotTimer = 0.95;
+      const nearby = this.spatialGrid.queryRadius(this.px, this.py, 270);
+      for (let i = 0; i < nearby.length; i++) {
+        const e = nearby[i];
         if (!e.alive) continue;
-        if (e.kind !== 'naval_mine' && e.kind !== 'defense_turret' && e.kind !== 'drill_drone' && e.kind !== 'boss' && e.kind !== 'rockslide') continue;
-        if (Math.hypot(e.x - this.px, e.y - this.py) < 265) {
+        if (
+          e.kind !== 'naval_mine' &&
+          e.kind !== 'defense_turret' &&
+          e.kind !== 'drill_drone' &&
+          e.kind !== 'boss' &&
+          e.kind !== 'boss_hardpoint' &&
+          e.kind !== 'rockslide'
+        ) {
+          continue;
+        }
+        if (Math.hypot(e.x - this.px, e.y - this.py) < 270) {
           this.damageEntity(e, 16 + this.weaponDamage * 0.45, false, false);
-          this.arcBolts.push({ x1: this.px, y1: this.py, x2: e.x, y2: e.y, life: 0.24 });
+          this.spawnArc(this.px, this.py, e.x, e.y, 0.24);
           break;
         }
       }
@@ -1427,10 +1892,20 @@ export class DiveEngine {
     const hitIds = new Set<number>([origin.id]);
     for (let c = 0; c < maxChains; c++) {
       let best: WorldEntity | null = null;
-      let bestD = 200;
-      for (const e of this.entities) {
+      let bestD = 205;
+      const nearby = this.spatialGrid.queryRadius(currX, currY, 205);
+      for (let i = 0; i < nearby.length; i++) {
+        const e = nearby[i];
         if (!e.alive || hitIds.has(e.id)) continue;
-        if (e.kind !== 'naval_mine' && e.kind !== 'defense_turret' && e.kind !== 'drill_drone' && e.kind !== 'boss') continue;
+        if (
+          e.kind !== 'naval_mine' &&
+          e.kind !== 'defense_turret' &&
+          e.kind !== 'drill_drone' &&
+          e.kind !== 'boss' &&
+          e.kind !== 'boss_hardpoint'
+        ) {
+          continue;
+        }
         const d = Math.hypot(e.x - currX, e.y - currY);
         if (d < bestD) {
           bestD = d;
@@ -1439,7 +1914,7 @@ export class DiveEngine {
       }
       if (!best) break;
       hitIds.add(best.id);
-      this.arcBolts.push({ x1: currX, y1: currY, x2: best.x, y2: best.y, life: 0.28 });
+      this.spawnArc(currX, currY, best.x, best.y, 0.28);
       this.damageEntity(best, dmg, false, false);
       currX = best.x;
       currY = best.y;
@@ -1464,9 +1939,7 @@ export class DiveEngine {
       );
     }
     if (e.hp <= 0) {
-      if (e.kind === 'naval_mine' && !fromDrill) {
-        this.triggerMineChainBlast(e);
-      }
+      if (e.kind === 'naval_mine' && !fromDrill) this.triggerMineChainBlast(e);
       this.detonateEntity(e);
       if (fromDrill) f7Bridge.impact('light');
     }
@@ -1475,48 +1948,71 @@ export class DiveEngine {
   private detonateEntity(e: WorldEntity): void {
     if (!e.alive) return;
     e.alive = false;
-    const heavy = e.kind === 'boss' || e.kind === 'naval_mine' || e.kind === 'sunken_hull';
-    if (e.kind === 'ore') {
+    const heavy = e.kind === 'boss' || e.kind === 'boss_hardpoint' || e.kind === 'naval_mine' || e.kind === 'sunken_hull' || e.kind === 'cracked_wall';
+    if (e.kind === 'ore' || e.kind === 'cracked_wall') {
       foleyAudio.playGeodeShatter();
-      this.hitStopTimer = 0.018;
+      this.hitStopTimer = 0.02;
     } else {
       foleyAudio.playImpactExplosion(heavy);
     }
     if (heavy) {
-      this.hitStopTimer = e.kind === 'boss' ? 0.055 : 0.025;
-      this.screenShake = Math.max(this.screenShake, e.kind === 'boss' ? 16 : 8.5);
+      this.hitStopTimer = e.kind === 'boss' ? 0.055 : 0.028;
+      this.screenShake = Math.max(this.screenShake, e.kind === 'boss' ? 16 : 9);
       f7Bridge.impact('heavy');
     }
 
-    const shardCol = e.oreId ? ORE_MAP[e.oreId].colorHex : e.kind === 'naval_mine' ? '#FF8038' : '#8EB5BE';
-    this.sonarRings.push({
-      x: e.x,
-      y: e.y,
-      radius: 12,
-      maxRadius: e.kind === 'boss' ? 190 : heavy ? 95 : 58,
-      alpha: 0.9,
-      color: shardCol,
-    });
+    const shardCol = e.oreId
+      ? ORE_MAP[e.oreId].colorHex
+      : e.kind === 'cracked_wall'
+      ? '#5CF8FF'
+      : e.kind === 'boss_hardpoint'
+      ? '#FFB038'
+      : e.kind === 'naval_mine'
+      ? '#FF8038'
+      : '#8EB5BE';
+
+    this.spawnRing(e.x, e.y, 12, e.kind === 'boss' ? 210 : heavy ? 115 : 58, shardCol, heavy);
 
     const count = e.kind === 'boss' ? 38 : 16;
     for (let i = 0; i < count; i++) {
       const ang = Math.random() * Math.PI * 2;
-      const spd = 55 + Math.random() * 170;
+      const spd = 55 + Math.random() * 175;
       this.spawnParticle('shard', e.x, e.y, Math.cos(ang) * spd, Math.sin(ang) * spd, 4 + Math.random() * 6.5, 0.48 + Math.random() * 0.42, shardCol);
     }
 
     if (e.kind === 'ore' && e.oreId) {
       this.oresMined += 1;
       for (let k = 0; k < 2; k++) {
-        this.dropOres.push({
-          x: e.x + (Math.random() - 0.5) * 18,
-          y: e.y + (Math.random() - 0.5) * 18,
-          vx: (Math.random() - 0.5) * 95,
-          vy: -32 - Math.random() * 55,
-          kind: 'ore',
-          oreId: e.oreId,
-          life: 16,
-        });
+        this.spawnDrop(e.x + (Math.random() - 0.5) * 18, e.y + (Math.random() - 0.5) * 18, (Math.random() - 0.5) * 95, -32 - Math.random() * 55, 'ore', e.oreId, 16);
+      }
+    } else if (e.kind === 'cracked_wall') {
+      // Secret Geode Vault Breached! Bursts 3 high-tier ores + bonus credits + Repair/O2 pickup!
+      this.vaultsBreached += 1;
+      const bonusCr = 95 + e.stratumIndex * 45;
+      this.runCredits += bonusCr;
+      this.runScrap += 5 + e.stratumIndex * 2;
+      const rareOre: OreId = e.oreId ?? 'cobalt';
+      for (let k = 0; k < 3; k++) {
+        this.spawnDrop(e.x + (Math.random() - 0.5) * 26, e.y, (Math.random() - 0.5) * 125, -45 - Math.random() * 45, 'ore', rareOre, 20);
+      }
+      this.spawnDrop(e.x, e.y, 0, -60, this.hull < this.maxHull * 0.75 ? 'repair' : 'o2', undefined, 22);
+      this.spawnParticle('text', e.x, e.y - 16, 0, -40, 15, 1.7, '#5CF8FF', `SECRET VAULT! +${bonusCr} CR`);
+    } else if (e.kind === 'boss_hardpoint') {
+      // Destroying Boss Hardpoint deals burst core damage & forces an instant 2.4s OVERHEATED VULNERABLE window!
+      const parent = this.entities.find((b) => b.id === e.parentBossId && b.alive);
+      this.runScrap += 8;
+      this.runCredits += 90 + e.stratumIndex * 35;
+      this.spawnDrop(e.x, e.y, 0, -52, this.hull < this.maxHull * 0.7 ? 'repair' : 'o2', undefined, 22);
+      if (parent) {
+        const coreBurst = Math.round(parent.maxHp * 0.12);
+        parent.hp = Math.max(1, parent.hp - coreBurst);
+        parent.hitFlash = 1.0;
+        const bs = this.bossState.get(parent.id);
+        if (bs) {
+          bs.mode = 'vulnerable';
+          bs.timer = 2.4;
+        }
+        this.spawnParticle('text', parent.x, parent.y - 52, 0, -34, 15, 1.6, '#62FAFF', `HARDPOINT CRUSHED · CORE EXPOSED!`);
       }
     } else if (e.kind === 'salvage_crate') {
       this.cratesBroken += 1;
@@ -1526,20 +2022,12 @@ export class DiveEngine {
       this.runScrap += bonusAl;
       foleyAudio.playDockLatch();
       this.spawnParticle('text', e.x, e.y - 8, 0, -44, 15, 1.4, '#FFE36E', `+${bonusCr} CR · +${bonusAl} AL`);
-      // Always drops a Hull Repair Weld Orb OR O2 Canister to sustain deep diving!
-      this.dropOres.push({
-        x: e.x,
-        y: e.y,
-        vx: (Math.random() - 0.5) * 45,
-        vy: -55,
-        kind: this.hull < this.maxHull * 0.78 ? 'repair' : 'o2',
-        life: 20,
-      });
+      this.spawnDrop(e.x, e.y, (Math.random() - 0.5) * 45, -55, this.hull < this.maxHull * 0.78 ? 'repair' : 'o2', undefined, 20);
     } else if (e.kind === 'sunken_hull') {
       this.runScrap += 8;
       const oreId: OreId = e.stratumIndex >= 4 ? 'titanium' : 'manganese';
       for (let k = 0; k < 3; k++) {
-        this.dropOres.push({ x: e.x, y: e.y, vx: (Math.random() - 0.5) * 115, vy: -42, kind: 'ore', oreId, life: 16 });
+        this.spawnDrop(e.x, e.y, (Math.random() - 0.5) * 115, -42, 'ore', oreId, 16);
       }
     } else if (e.kind === 'naval_mine') {
       this.minesCleared += 1;
@@ -1549,28 +2037,57 @@ export class DiveEngine {
       this.turretsDisabled += 1;
       this.runScrap += 5;
       this.runCredits += 48 + e.stratumIndex * 22;
-      if (Math.random() < 0.55) {
-        this.dropOres.push({ x: e.x, y: e.y, vx: 0, vy: -45, kind: 'repair', life: 18 });
-      }
+      if (Math.random() < 0.55) this.spawnDrop(e.x, e.y, 0, -45, 'repair', undefined, 18);
     } else if (e.kind === 'drill_drone') {
       this.runScrap += 4;
       this.runCredits += 38 + e.stratumIndex * 18;
-      if (Math.random() < 0.45) {
-        this.dropOres.push({ x: e.x, y: e.y, vx: 0, vy: -45, kind: 'o2', life: 18 });
-      }
+      if (Math.random() < 0.45) this.spawnDrop(e.x, e.y, 0, -45, 'o2', undefined, 18);
     } else if (e.kind === 'boss') {
+      // Clean up any surviving hardpoints
+      for (const hp of this.entities) {
+        if (hp.kind === 'boss_hardpoint' && hp.parentBossId === e.id) hp.alive = false;
+      }
       this.bossesDestroyed += 1;
       const payout = 320 + e.stratumIndex * 260;
       this.runCredits += payout;
       this.runScrap += 24 + e.stratumIndex * 10;
       this.callbacks.onBossDefeated(STRATA[e.stratumIndex - 1]?.bossId ?? 'boss');
       this.spawnParticle('text', e.x, e.y, 0, -36, 17, 2.0, '#FFE478', `BOSS CLEARED +${payout} CR`);
+
+      if (this.mode === 'gauntlet') {
+        if (this.gauntletWaveIdx >= 4) {
+          // Cleared all 5 Bosses in Deep-Core Gauntlet!
+          this.runCredits += 1200;
+          this.runScrap += 55;
+          this.extractNow('Deep-Core Gauntlet 5/5 Cleared!');
+          return;
+        }
+        // Trigger Intermission Module Draft + Full Recharge before Next Wave!
+        this.gauntletWavePending = true;
+        this.paused = true;
+        this.holdingFire = false;
+        this.oxygen = this.maxOxygen;
+        this.battery = this.maxBattery;
+        this.hull = Math.min(this.maxHull, this.hull + Math.round(this.maxHull * 0.55));
+        const choices = this.rollModuleChoices(Math.min(5, this.gauntletWaveIdx + 2), 3);
+        this.callbacks.onBeaconOpen({
+          beaconId: -1,
+          depthM: STRATA[this.gauntletWaveIdx].maxDepthM,
+          bankedCredits: payout,
+          choices,
+          bonusChoiceUsed: false,
+          isGauntletIntermission: true,
+          gauntletNextWave: this.gauntletWaveIdx + 2,
+        });
+        return;
+      }
+
       const bossOre: OreId = e.stratumIndex >= 5 ? 'osmium' : e.stratumIndex >= 4 ? 'titanium' : e.stratumIndex >= 3 ? 'manganese' : 'cobalt';
       for (let k = 0; k < 5; k++) {
-        this.dropOres.push({ x: e.x, y: e.y, vx: (Math.random() - 0.5) * 145, vy: -52 - Math.random() * 52, kind: 'ore', oreId: bossOre, life: 22 });
+        this.spawnDrop(e.x, e.y, (Math.random() - 0.5) * 145, -52 - Math.random() * 52, 'ore', bossOre, 22);
       }
-      this.dropOres.push({ x: e.x - 24, y: e.y, vx: -30, vy: -60, kind: 'repair', life: 24 });
-      this.dropOres.push({ x: e.x + 24, y: e.y, vx: 30, vy: -60, kind: 'o2', life: 24 });
+      this.spawnDrop(e.x - 24, e.y, -30, -60, 'repair', undefined, 24);
+      this.spawnDrop(e.x + 24, e.y, 30, -60, 'o2', undefined, 24);
     }
   }
 
@@ -1581,7 +2098,10 @@ export class DiveEngine {
     const comboMult = 1 + Math.min(0.55, (this.miningCombo - 1) * 0.08);
     const depthM = Math.max(0, (this.py - 54) / PIXELS_PER_METER);
     const stratumMult = STRATUM_PAYOUT_MULT[Math.min(4, getStratumForDepth(depthM).index - 1)];
-    const val = Math.round(def.value * stratumMult * comboMult * this.oreValueMult * (1 + (this.save.selectedAscension - 1) * 0.15));
+    const overclockMult = this.crushOverclock ? 1.35 : 1.0;
+    const val = Math.round(
+      def.value * stratumMult * comboMult * overclockMult * this.oreValueMult * (1 + (this.save.selectedAscension - 1) * 0.15)
+    );
 
     this.callbacks.onDiscoverOre(oreId);
     foleyAudio.playCrystalCollect(this.miningCombo);
@@ -1600,7 +2120,8 @@ export class DiveEngine {
           rotDeg: Math.round(Math.random() * 360),
         });
       }
-      this.spawnParticle('text', this.px, this.py - 30, 0, -44, 14, 1.05, def.colorHex, `+${val} CR${this.miningCombo >= 3 ? ` x${this.miningCombo}` : ''}`);
+      const tag = this.crushOverclock ? ' OVERCLOCK!' : this.miningCombo >= 3 ? ` x${this.miningCombo}` : '';
+      this.spawnParticle('text', this.px, this.py - 30, 0, -44, 14, 1.05, def.colorHex, `+${val} CR${tag}`);
     } else {
       const partial = Math.round(val * 0.5);
       this.runCredits += partial;
@@ -1613,7 +2134,7 @@ export class DiveEngine {
     this.hull = Math.max(0, this.hull - dmg);
     this.playerHitFlash = 1.0;
     if (withShake) {
-      this.invulnTimer = 0.85; // Fair invulnerability grace period!
+      this.invulnTimer = 0.85;
       this.hitStopTimer = 0.022;
       this.screenShake = Math.max(this.screenShake, 9.5);
       foleyAudio.playHullImpactClang();
@@ -1633,27 +2154,24 @@ export class DiveEngine {
     color: string,
     text?: string
   ): void {
-    for (let i = 0; i < this.particles.length; i++) {
-      const p = this.particles[i];
-      if (!p.active) {
-        p.active = true;
-        p.kind = kind;
-        p.x = x;
-        p.y = y;
-        p.vx = vx;
-        p.vy = vy;
-        p.size = size;
-        p.life = life;
-        p.maxLife = life;
-        p.color = color;
-        p.text = text;
-        return;
-      }
-    }
+    const p = this.particlePool.acquire();
+    p.kind = kind;
+    p.x = x;
+    p.y = y;
+    p.vx = vx;
+    p.vy = vy;
+    p.size = size;
+    p.life = life;
+    p.maxLife = life;
+    p.color = color;
+    p.text = text;
   }
 
   private renderFrame(): void {
-    const depthM = Math.max(0, (this.py - 54) / PIXELS_PER_METER);
+    const depthM =
+      this.mode === 'gauntlet'
+        ? STRATA[Math.min(4, this.gauntletWaveIdx)].minDepthM + 160
+        : Math.max(0, (this.py - 54) / PIXELS_PER_METER);
     const stratum = getStratumForDepth(depthM);
     const palette = sampleDepthPalette(depthM);
     const shakeX = this.screenShake > 0.2 ? (Math.random() - 0.5) * this.screenShake : 0;
@@ -1661,15 +2179,16 @@ export class DiveEngine {
     const cx = this.camX + shakeX;
     const cy = this.camY + shakeY;
 
-    // 1) Infinite Mathematically Seam-Free Procedural Multi-Layer Parallax Canyon + Contact Occlusion Shadows!
+    // 1) Infinite Mathematically Seam-Free Procedural Multi-Layer Canyon + Parallax Sunken Megastructures!
     this.renderInfiniteSeamlessBackdrop(depthM, palette, cx, cy);
 
-    // 2) WebGL2 Dynamic Normal-Mapped PBR Sprites
+    // 2) WebGL2 Dynamic Normal-Mapped PBR Sprites (with Live Hull Livery Tint & Visible Modular Hardpoints!)
     const drawList: SpriteDrawItem[] = [];
     let nearestThermal: [number, number] = [this.px, this.py + 500];
     let thermalStrength = stratum.index >= 4 ? 0.55 : 0;
 
-    for (const e of this.entities) {
+    for (let i = 0; i < this.entities.length; i++) {
+      const e = this.entities[i];
       if (!e.alive) continue;
       if (e.y < cy - 110 || e.y > cy + this.viewH + 110) continue;
       if (e.kind === 'thermal_vent') {
@@ -1683,13 +2202,25 @@ export class DiveEngine {
         key: e.spriteKey,
         x: e.x,
         y: e.y,
-        size: e.radius * (e.kind === 'boss' ? 2.45 : e.kind === 'sunken_hull' ? 2.4 : 2.25),
+        size: e.radius * (e.kind === 'boss' ? 2.45 : e.kind === 'sunken_hull' ? 2.4 : e.kind === 'boss_hardpoint' ? 2.35 : 2.25),
         rotation: e.rotation,
         hitFlash: e.hitFlash,
         sonarGlow: e.revealedTimer > 0 ? Math.min(1, e.revealedTimer / 2.5) : 0,
       });
     }
 
+    // Rising Salvage Capsule 3D Sprite!
+    if (this.risingCapsule.active) {
+      drawList.push({
+        key: 'prop_salvage_capsule',
+        x: this.risingCapsule.x,
+        y: this.risingCapsule.y,
+        size: 44,
+        rotation: Math.sin(this.elapsedSec * 9) * 0.1,
+      });
+    }
+
+    // Orbiting Helper Drones
     for (let d = 0; d < this.droneCount; d++) {
       const ang = this.elapsedSec * 2.2 + (d * Math.PI * 2) / this.droneCount;
       drawList.push({
@@ -1701,7 +2232,30 @@ export class DiveEngine {
       });
     }
 
-    // Animated spinning rotary drill bit slightly vibrating during active excavation!
+    // Visible Modular Hardpoint Attachments Mounted Directly Onto the Live Bathyscaphe!
+    const hasThrusterMod = this.installedIds.some((id) => MODULE_MAP[id]?.category === 'thrusters');
+    const hasWeaponMod = this.installedIds.some((id) => MODULE_MAP[id]?.category === 'weapons');
+    const hasOpticMod = this.installedIds.some((id) => MODULE_MAP[id]?.category === 'optics');
+
+    if (hasThrusterMod) {
+      drawList.push({
+        key: 'attach_thruster_wings',
+        x: this.px,
+        y: this.py,
+        size: 86,
+        rotation: this.visualTilt,
+        tintRgb: this.hullTintRgb,
+      });
+    }
+    if (hasWeaponMod) {
+      drawList.push({
+        key: 'attach_harpoon_pod',
+        x: this.px,
+        y: this.py,
+        size: 86,
+        rotation: this.visualTilt,
+      });
+    }
     if (this.isDrilling || this.drillSurgeTimer > 0) {
       const vib = Math.sin(this.elapsedSec * 65) * 2.4;
       drawList.push({
@@ -1713,6 +2267,7 @@ export class DiveEngine {
       });
     }
 
+    // Equipped 3D Bathyscaphe Hull with Dynamic Industrial Livery Tint!
     drawList.push({
       key: this.save.selectedHull,
       x: this.px,
@@ -1720,7 +2275,18 @@ export class DiveEngine {
       size: 74,
       rotation: this.visualTilt,
       hitFlash: this.playerHitFlash,
+      tintRgb: this.hullTintRgb,
     });
+
+    if (hasOpticMod) {
+      drawList.push({
+        key: 'attach_sonar_dome',
+        x: this.px,
+        y: this.py,
+        size: 82,
+        rotation: this.visualTilt,
+      });
+    }
 
     const lampDirX = Math.cos(this.aimAngle);
     const lampDirY = Math.sin(this.aimAngle);
@@ -1745,14 +2311,10 @@ export class DiveEngine {
       thermalStrength,
     });
 
-    // 3) Volumetric Lighting, Combat Telegraphs, Auto-Target Reticle, Pickups & Diegetic HUD
+    // 3) Volumetric Lighting, Marine Silt, Combat Telegraphs, Shockwaves & Diegetic HUD
     this.renderVfxOverlay(cx, cy, depthM, palette.ambient, lamp1Pos, lamp2Pos);
   }
 
-  /**
-   * 100% INFINITE MATHEMATICALLY SEAM-FREE MULTI-LAYER PARALLAX CANYON
-   * Zero tiled bitmap seams or mirror creases EVER — smooth continuous optical depth transition!
-   */
   private renderInfiniteSeamlessBackdrop(
     depthM: number,
     pal: ReturnType<typeof sampleDepthPalette>,
@@ -1772,8 +2334,8 @@ export class DiveEngine {
     ctx.fillStyle = grad;
     ctx.fillRect(0, 0, w, h);
 
-    // 2) Seamless Sunlit Surface Water Sheen (pure transparent-fading gradient — ZERO hard horizontal cutoff!)
-    if (depthM < 180) {
+    // 2) Seamless Sunlit Surface Water Sheen (pure transparent-fading gradient — ZERO hard cutoff!)
+    if (this.mode !== 'gauntlet' && depthM < 180) {
       const surfAlpha = Math.max(0, 1 - depthM / 180);
       const topY = -cy * 0.25;
       const sheenH = Math.min(h * 0.62, 340);
@@ -1790,8 +2352,8 @@ export class DiveEngine {
       }
     }
 
-    // 3) Sweeping Volumetric Sunbeams in Upper Sunlit Zone (0..260m)
-    if (depthM < 260) {
+    // 3) Sweeping Volumetric Sunbeams in Upper Zone (0..260m)
+    if (this.mode !== 'gauntlet' && depthM < 260) {
       const rayAlpha = Math.max(0, 1 - depthM / 260) * 0.16;
       ctx.save();
       ctx.globalCompositeOperation = 'screen';
@@ -1813,10 +2375,27 @@ export class DiveEngine {
       ctx.restore();
     }
 
-    // 4) Infinite Dual-Layer Procedural Jagged Basalt Canyon Walls (Far 0.30x + Near 0.65x Parallax — ZERO SEAMS!)
+    // 3b) Parallax Sunken Architectural Megastructures Scrolling Majestically Behind the Canyon!
+    const megaSpacing = 440;
+    const parallaxY = cy * 0.24;
+    const firstSlot = Math.max(0, Math.floor((parallaxY - 220) / megaSpacing));
+    for (let slot = firstSlot; slot <= firstSlot + 3; slot++) {
+      const im = this.megaImgs[slot % this.megaImgs.length];
+      if (!im || !im.complete || im.naturalWidth === 0) continue;
+      const my = slot * megaSpacing - parallaxY + 180;
+      if (my < -220 || my > h + 220) continue;
+      const mw = w * 0.92;
+      const mh = mw * (320 / 512);
+      const mx = slot % 2 === 0 ? -w * 0.08 : w * 0.16;
+      ctx.save();
+      ctx.globalAlpha = 0.24;
+      ctx.drawImage(im, mx, my, mw, mh);
+      ctx.restore();
+    }
+
+    // 4) Infinite Dual-Layer Procedural Jagged Basalt Canyon Walls (ZERO SEAMS!)
     const drawCanyonWalls = (scrollFactor: number, baseInset: number, amp: number, fillCol: string, rimCol: string | null) => {
       const step = 28;
-      // Left Wall
       ctx.beginPath();
       ctx.moveTo(0, -step);
       for (let y = -step; y <= h + step; y += step) {
@@ -1839,16 +2418,15 @@ export class DiveEngine {
         ctx.globalAlpha = 1;
       }
 
-      // Right Wall
       ctx.beginPath();
       ctx.moveTo(w, -step);
       for (let y = -step; y <= h + step; y += step) {
         const wy = y + cy * scrollFactor;
         const ridge =
-          Math.cos(wy * 0.009 + 2.1) * amp +
-          Math.sin(wy * 0.019 + 0.6) * (amp * 0.45) +
-          Math.cos(wy * 0.043) * (amp * 0.18);
-        ctx.lineTo(Math.min(w - 12, w - (baseInset + ridge)), y);
+          Math.sin(wy * 0.0092 + 2.3) * amp +
+          Math.cos(wy * 0.019 + 0.5) * (amp * 0.45) +
+          Math.sin(wy * 0.051 + 1.1) * (amp * 0.18);
+        ctx.lineTo(w - Math.max(12, baseInset + ridge), y);
       }
       ctx.lineTo(w, h + step);
       ctx.closePath();
@@ -1863,44 +2441,60 @@ export class DiveEngine {
       }
     };
 
-    drawCanyonWalls(0.28, w * 0.21, 28, pal.cliffFar, null);
-    drawCanyonWalls(0.62, w * 0.11, 24, pal.cliffNear, pal.vein);
+    drawCanyonWalls(0.32, w * 0.17, 26, pal.cliffFar, null);
+    drawCanyonWalls(0.68, w * 0.10, 19, pal.cliffNear, pal.vein);
 
-    // 5) Real 3D Blender Surface Research Barge Floating at 0m + Winch Cable!
-    if (cy < 260 && this.bargeImg.complete && this.bargeImg.naturalWidth > 0) {
-      const bargeScreenY = (14 - cy) * sy;
-      const bw = w * 0.68;
-      const bh = bw * (this.bargeImg.naturalHeight / this.bargeImg.naturalWidth);
+    // 4b) Stratum 1 Subtle Cross-Current Flow Ribbons
+    if (this.mode !== 'gauntlet' && depthM > 20 && depthM < 300) {
       ctx.save();
-      ctx.drawImage(this.bargeImg, (w - bw) * 0.5, bargeScreenY - bh * 0.62, bw, bh);
-      // Steel winch tether cable down to submersible near surface
-      if (depthM < 65) {
-        ctx.strokeStyle = 'rgba(205, 232, 242, 0.52)';
-        ctx.lineWidth = 2;
+      ctx.strokeStyle = 'rgba(182, 250, 255, 0.16)';
+      ctx.lineWidth = 1.6;
+      const dir = Math.sin(this.elapsedSec * 0.7) >= 0 ? 1 : -1;
+      for (let i = 0; i < 6; i++) {
+        const ry = ((i * 145 + this.elapsedSec * 12) % h);
+        const rx = ((i * 88 + this.elapsedSec * 52 * dir) % w + w) % w;
         ctx.beginPath();
-        ctx.moveTo(w * 0.5, bargeScreenY);
-        ctx.lineTo((this.px - cx) * sx, (this.py - cy) * sy - 26);
+        ctx.moveTo(rx, ry);
+        ctx.lineTo(rx + 42 * dir, ry + Math.sin(this.elapsedSec * 2 + i) * 4);
         ctx.stroke();
       }
       ctx.restore();
     }
 
-    // 6) Grounded Underwater Ambient Occlusion Shadows + Geode Glow Halos Behind Active Sprites!
-    for (const e of this.entities) {
-      if (!e.alive) continue;
-      if (e.y < cy - 90 || e.y > cy + this.viewH + 90) continue;
+    // 5) Real 3D Blender Surface Research Barge Floating at 0m Waterline!
+    const waterScreenY = (26 - cy) * sy;
+    if (this.mode !== 'gauntlet' && waterScreenY > -150 && waterScreenY < h * 0.65 && this.bargeImg.complete && this.bargeImg.naturalWidth > 0) {
+      const bw = Math.min(280, w * 0.72);
+      const bh = bw * (400 / 768);
+      const bob = Math.sin(this.elapsedSec * 1.5) * 3;
+      ctx.save();
+      ctx.drawImage(this.bargeImg, w * 0.5 - bw * 0.5, waterScreenY - bh * 0.78 + bob, bw, bh);
+      // Surface foam ribbon during Splashdown launch
+      ctx.strokeStyle = 'rgba(235, 252, 255, 0.82)';
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      for (let x = 0; x <= w; x += 14) {
+        const wy = waterScreenY + Math.sin(x * 0.04 + this.elapsedSec * 3.2) * 3;
+        if (x === 0) ctx.moveTo(x, wy);
+        else ctx.lineTo(x, wy);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 6) Contact Ambient Occlusion Shadows & Glowing Geode / Vault Auras
+    for (let i = 0; i < this.entities.length; i++) {
+      const e = this.entities[i];
+      if (!e.alive || e.y < cy - 80 || e.y > cy + this.viewH + 80) continue;
       const ex = (e.x - cx) * sx;
       const ey = (e.y - cy) * sy;
-      const rr = e.radius * sx * 1.15;
-
-      // Soft contact shadow
+      const rr = e.radius * sx * 1.05;
       ctx.save();
       ctx.fillStyle = 'rgba(2, 12, 20, 0.34)';
       ctx.beginPath();
       ctx.ellipse(ex + 3, ey + 6, rr, rr * 0.88, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Luminous crystalline aura behind Mineral Geodes & Salvage Crates!
       if (e.kind === 'ore' && e.oreId) {
         const col = ORE_MAP[e.oreId].colorHex;
         const pulse = 0.78 + Math.sin(this.elapsedSec * 3.5 + e.id) * 0.22;
@@ -1911,6 +2505,16 @@ export class DiveEngine {
         ctx.fillStyle = g;
         ctx.beginPath();
         ctx.arc(ex, ey, rr * 1.75, 0, Math.PI * 2);
+        ctx.fill();
+      } else if (e.kind === 'cracked_wall') {
+        const pulse = 0.65 + Math.sin(this.elapsedSec * 4.2 + e.id) * 0.35;
+        const g = ctx.createRadialGradient(ex, ey, 5, ex, ey, rr * 1.65);
+        g.addColorStop(0, '#5CF8FF');
+        g.addColorStop(1, 'rgba(0,0,0,0)');
+        ctx.globalAlpha = (e.revealedTimer > 0 ? 0.55 : 0.20) * pulse;
+        ctx.fillStyle = g;
+        ctx.beginPath();
+        ctx.arc(ex, ey, rr * 1.65, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();
@@ -1951,29 +2555,49 @@ export class DiveEngine {
     }
     ctx.restore();
 
+    // 1a) Illuminated Suspended Marine Silt Motes (glint brightly inside twin headlamp cones!)
+    ctx.save();
+    for (let i = 0; i < this.siltMotes.length; i++) {
+      const m = this.siltMotes[i];
+      const my = ((m.y - cy * 0.85 - this.elapsedSec * m.spd) % this.viewH + this.viewH) % this.viewH;
+      const mx = (m.x + Math.sin(this.elapsedSec * 0.8 + i) * 14);
+      const sxp = mx * sx;
+      const syp = my * sy;
+      const wx = mx;
+      const wy = cy + my;
+      const dLamp = Math.hypot(wx - this.px, wy - this.py);
+      const lit = dLamp < this.headlampRange * 0.85 ? 0.55 : 0.16;
+      ctx.fillStyle = `rgba(225, 250, 255, ${lit})`;
+      ctx.beginPath();
+      ctx.arc(sxp, syp, m.r, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+
     const subScrX = (this.px - cx) * sx;
     const subScrY = (this.py - cy) * sy;
 
     // 1b) Active Hydro-Shield Bubble during Purge i-frames!
     if (this.shieldTimer > 0) {
       ctx.save();
-      const sa = Math.min(1, this.shieldTimer * 2.5);
-      const sg = ctx.createRadialGradient(subScrX, subScrY, 12, subScrX, subScrY, 44 * sx);
-      sg.addColorStop(0, `rgba(88, 246, 255, ${0.08 * sa})`);
-      sg.addColorStop(0.75, `rgba(88, 246, 255, ${0.32 * sa})`);
-      sg.addColorStop(1, `rgba(255, 236, 130, ${0.85 * sa})`);
+      const sa = Math.min(1, this.shieldTimer * 2.2);
+      const sg = ctx.createRadialGradient(subScrX, subScrY, 12, subScrX, subScrY, 46 * sx);
+      sg.addColorStop(0, `rgba(88, 246, 255, ${0.10 * sa})`);
+      sg.addColorStop(0.75, `rgba(88, 246, 255, ${0.34 * sa})`);
+      sg.addColorStop(1, `rgba(255, 236, 130, ${0.88 * sa})`);
       ctx.fillStyle = sg;
       ctx.beginPath();
-      ctx.arc(subScrX, subScrY, 44 * sx, 0, Math.PI * 2);
+      ctx.arc(subScrX, subScrY, 46 * sx, 0, Math.PI * 2);
       ctx.fill();
-      ctx.strokeStyle = `rgba(145, 252, 255, ${0.95 * sa})`;
-      ctx.lineWidth = 2.6;
+      ctx.strokeStyle = `rgba(145, 252, 255, ${0.96 * sa})`;
+      ctx.lineWidth = 2.8;
       ctx.stroke();
       ctx.restore();
     }
 
-    // 2) Dropped Ores & Glowing Repair / O2 Combat Pickups
-    for (const o of this.dropOres) {
+    // 2) Pooled Dropped Ores & Glowing Repair / O2 Combat Pickups
+    for (const o of this.dropOrePool.items) {
+      if (!o.active) continue;
       const ox = (o.x - cx) * sx;
       const oy = (o.y - cy) * sy;
       if (o.kind === 'repair' && this.repairImg.complete && this.repairImg.naturalWidth > 0) {
@@ -2007,7 +2631,7 @@ export class DiveEngine {
       ctx.restore();
     }
 
-    // 3) Telegraphed Rockslide Ceiling Warnings
+    // 3) Telegraphed Rockslide Warnings
     for (const rw of this.rockslideWarnings) {
       const rx = (rw.x - cx) * sx;
       const pulse = 0.5 + 0.5 * Math.sin(this.elapsedSec * 22);
@@ -2030,21 +2654,20 @@ export class DiveEngine {
       ctx.restore();
     }
 
-    // 4) Entity Battle Telegraphs, Auto-Target Reticle, Mine Proximity Rings, Rock Cracks & HP Bars
-    for (const e of this.entities) {
-      if (!e.alive) continue;
-      if (e.y < cy - 60 || e.y > cy + this.viewH + 60) continue;
+    // 4) Entity Telegraphs, Auto-Target Reticle, Relay Beacon Halo, Boss Hardpoint Beams & HP Bars
+    for (let i = 0; i < this.entities.length; i++) {
+      const e = this.entities[i];
+      if (!e.alive || e.y < cy - 60 || e.y > cy + this.viewH + 60) continue;
       const ex = (e.x - cx) * sx;
       const ey = (e.y - cy) * sy;
 
-      // Crisp Rotating Auto-Target Lock-On Reticle on currently targeted threat!
       if (e.id === this.lockedTargetId) {
         ctx.save();
         ctx.translate(ex, ey);
         ctx.rotate(this.elapsedSec * 2.4);
         const rr = (e.radius + 11) * sx;
-        ctx.strokeStyle = '#FFE055';
-        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = e.kind === 'boss_hardpoint' ? '#62FAFF' : '#FFE055';
+        ctx.lineWidth = 2.4;
         for (let k = 0; k < 4; k++) {
           const a = k * (Math.PI * 0.5);
           ctx.beginPath();
@@ -2054,7 +2677,20 @@ export class DiveEngine {
         ctx.restore();
       }
 
-      // Moored Naval Mine Chain + Armed Proximity Fuse Pulse!
+      if (e.kind === 'boss_hardpoint' && e.parentBossId) {
+        const parent = this.entities.find((b) => b.id === e.parentBossId && b.alive);
+        if (parent) {
+          ctx.save();
+          ctx.strokeStyle = 'rgba(255, 174, 52, 0.65)';
+          ctx.lineWidth = 2.2;
+          ctx.beginPath();
+          ctx.moveTo((parent.x - cx) * sx, (parent.y - cy) * sy);
+          ctx.lineTo(ex, ey);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
       if (e.kind === 'naval_mine') {
         ctx.strokeStyle = 'rgba(78,94,106,0.72)';
         ctx.lineWidth = 2;
@@ -2080,7 +2716,6 @@ export class DiveEngine {
         }
       }
 
-      // Defense Turret Sweeping Laser Sightline Telegraph (`0.75s` before fire!)
       if (e.kind === 'defense_turret' && e.fireCooldown > 0 && e.fireCooldown < 0.75) {
         const d = Math.hypot(this.px - e.x, this.py - e.y);
         if (d < 350) {
@@ -2096,7 +2731,6 @@ export class DiveEngine {
         }
       }
 
-      // Drone Charge-Up Amber Telegraph or Overheated Cyan Punish Aura!
       if (e.kind === 'drill_drone') {
         const ds = this.droneState.get(e.id);
         if (ds?.mode === 'charge') {
@@ -2121,7 +2755,6 @@ export class DiveEngine {
         }
       }
 
-      // Boss Vulnerable Cyan Overheat Ring
       if (e.kind === 'boss' && this.bossState.get(e.id)?.mode === 'vulnerable') {
         ctx.save();
         ctx.strokeStyle = '#58F6FF';
@@ -2145,23 +2778,49 @@ export class DiveEngine {
         ctx.restore();
       }
 
-      if (e.revealedTimer > 0 && (e.kind === 'ore' || e.kind === 'salvage_crate' || e.kind === 'naval_mine' || e.kind === 'defense_turret')) {
+      if (e.kind === 'relay_pod' && !e.relayUsed) {
+        const pulse = 0.65 + Math.sin(this.elapsedSec * 5.0) * 0.35;
         ctx.save();
-        ctx.strokeStyle = e.kind === 'ore' ? 'rgba(42,248,238,0.9)' : e.kind === 'salvage_crate' ? 'rgba(255,222,74,0.92)' : 'rgba(255,112,56,0.9)';
-        ctx.lineWidth = 2.2;
+        ctx.strokeStyle = `rgba(255, 210, 68, ${0.72 * pulse})`;
+        ctx.lineWidth = 2.6;
+        ctx.setLineDash([5, 5]);
         ctx.beginPath();
-        ctx.arc(ex, ey, (e.radius + 7) * sx, 0, Math.PI * 2);
+        ctx.arc(ex, ey, (e.radius + 13 + pulse * 7) * sx, 0, Math.PI * 2);
         ctx.stroke();
+        ctx.setLineDash([]);
         ctx.restore();
       }
 
-      if (e.hp < e.maxHp && e.kind !== 'boss' && e.kind !== 'docking_beacon' && e.kind !== 'thermal_vent') {
+      if (e.revealedTimer > 0 && (e.kind === 'ore' || e.kind === 'salvage_crate' || e.kind === 'cracked_wall' || e.kind === 'naval_mine' || e.kind === 'defense_turret')) {
+        ctx.save();
+        ctx.strokeStyle =
+          e.kind === 'cracked_wall'
+            ? '#5CF8FF'
+            : e.kind === 'ore'
+            ? 'rgba(42,248,238,0.9)'
+            : e.kind === 'salvage_crate'
+            ? 'rgba(255,222,74,0.92)'
+            : 'rgba(255,112,56,0.9)';
+        ctx.lineWidth = e.kind === 'cracked_wall' ? 3.2 : 2.2;
+        ctx.beginPath();
+        ctx.arc(ex, ey, (e.radius + 8) * sx, 0, Math.PI * 2);
+        ctx.stroke();
+        if (e.kind === 'cracked_wall') {
+          ctx.font = '900 10px Consolas, monospace';
+          ctx.textAlign = 'center';
+          ctx.fillStyle = '#72FAFF';
+          ctx.fillText('VAULT', ex, ey - e.radius * sy - 10);
+        }
+        ctx.restore();
+      }
+
+      if (e.hp < e.maxHp && e.kind !== 'boss' && e.kind !== 'docking_beacon' && e.kind !== 'thermal_vent' && e.kind !== 'relay_pod') {
         const pct = Math.max(0, e.hp / e.maxHp);
         const dmgRatio = 1 - pct;
         if (dmgRatio > 0.15) {
           const rPx = e.radius * sx * 0.78;
           ctx.save();
-          ctx.strokeStyle = e.kind === 'ore' ? 'rgba(220,255,255,0.85)' : 'rgba(18,32,42,0.82)';
+          ctx.strokeStyle = e.kind === 'ore' || e.kind === 'cracked_wall' ? 'rgba(220,255,255,0.85)' : 'rgba(18,32,42,0.82)';
           ctx.lineWidth = 1.8;
           ctx.beginPath();
           ctx.moveTo(ex - rPx * 0.5, ey - rPx * 0.3);
@@ -2177,13 +2836,14 @@ export class DiveEngine {
         const bw = 40;
         ctx.fillStyle = 'rgba(6,16,24,0.84)';
         ctx.fillRect(ex - bw / 2, ey - e.radius * sy - 13, bw, 6);
-        ctx.fillStyle = e.kind === 'ore' ? '#3FE5EA' : e.kind === 'salvage_crate' ? '#FFE159' : '#F4B829';
+        ctx.fillStyle = e.kind === 'cracked_wall' ? '#5CF8FF' : e.kind === 'boss_hardpoint' ? '#FF8C36' : e.kind === 'ore' ? '#3FE5EA' : '#F4B829';
         ctx.fillRect(ex - bw / 2 + 1, ey - e.radius * sy - 12, (bw - 2) * pct, 4);
       }
     }
 
-    // 5) Projectiles & Voltaic Arcs
-    for (const pr of this.projectiles) {
+    // 5) Pooled Projectiles & Voltaic Arcs
+    for (const pr of this.projectilePool.items) {
+      if (!pr.active) continue;
       const px = (pr.x - cx) * sx;
       const py = (pr.y - cy) * sy;
       ctx.save();
@@ -2197,7 +2857,8 @@ export class DiveEngine {
       ctx.stroke();
       ctx.restore();
     }
-    for (const bolt of this.arcBolts) {
+    for (const bolt of this.arcBoltPool.items) {
+      if (!bolt.active) continue;
       ctx.save();
       ctx.strokeStyle = `rgba(116, 232, 255, ${Math.min(1, bolt.life * 4)})`;
       ctx.lineWidth = 2.8;
@@ -2217,28 +2878,28 @@ export class DiveEngine {
       ctx.restore();
     }
 
-    // 6) Sonar & Shockwave Rings
-    for (const ring of this.sonarRings) {
+    // 6) Pooled Sonar & Underwater Shockwave Rings
+    for (const ring of this.sonarRingPool.items) {
+      if (!ring.active) continue;
       const rx = (ring.x - cx) * sx;
       const ry = (ring.y - cy) * sy;
       ctx.save();
       ctx.strokeStyle = ring.color;
-      ctx.globalAlpha = ring.alpha * 0.9;
-      ctx.lineWidth = 3.5;
+      ctx.globalAlpha = ring.alpha * (ring.isShockwave ? 0.95 : 0.88);
+      ctx.lineWidth = ring.isShockwave ? 5.2 : 3.5;
       ctx.beginPath();
       ctx.arc(rx, ry, ring.radius * sx, 0, Math.PI * 2);
       ctx.stroke();
       ctx.globalAlpha = ring.alpha * 0.42;
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1.6;
       ctx.beginPath();
       ctx.arc(rx, ry, Math.max(2, (ring.radius - 14) * sx), 0, Math.PI * 2);
       ctx.stroke();
       ctx.restore();
     }
 
-    // 7) Pooled Particles & Crisp Floating Combat / Payout Numbers
-    for (let i = 0; i < this.particles.length; i++) {
-      const p = this.particles[i];
+    // 7) Pooled Particles & Floating Combat Text
+    for (const p of this.particlePool.items) {
       if (!p.active) continue;
       const px = (p.x - cx) * sx;
       const py = (p.y - cy) * sy;
@@ -2265,28 +2926,30 @@ export class DiveEngine {
       ctx.restore();
     }
 
-    // 7b) Diegetic Left-Edge Depth Ruler (50m markers)
-    const startM = Math.max(50, Math.floor((cy / PIXELS_PER_METER) / 50) * 50);
-    const endM = Math.ceil(((cy + this.viewH) / PIXELS_PER_METER) / 50) * 50;
-    ctx.save();
-    ctx.font = '800 11px Consolas, monospace';
-    ctx.fillStyle = 'rgba(222, 248, 255, 0.72)';
-    ctx.strokeStyle = 'rgba(222, 248, 255, 0.45)';
-    ctx.lineWidth = 1.5;
-    for (let dm = startM; dm <= endM; dm += 50) {
-      const wy = 54 + dm * PIXELS_PER_METER;
-      const syMark = (wy - cy) * sy;
-      if (syMark < 118 || syMark > this.cssH - 135) continue;
-      ctx.beginPath();
-      ctx.moveTo(0, syMark);
-      ctx.lineTo(14, syMark);
-      ctx.stroke();
-      ctx.fillText(`${dm}m`, 18, syMark + 4);
+    // 7b) Left-Edge Depth Ruler
+    if (this.mode !== 'gauntlet') {
+      const startM = Math.max(50, Math.floor((cy / PIXELS_PER_METER) / 50) * 50);
+      const endM = Math.ceil(((cy + this.viewH) / PIXELS_PER_METER) / 50) * 50;
+      ctx.save();
+      ctx.font = '800 11px Consolas, monospace';
+      ctx.fillStyle = 'rgba(222, 248, 255, 0.72)';
+      ctx.strokeStyle = 'rgba(222, 248, 255, 0.45)';
+      ctx.lineWidth = 1.5;
+      for (let dm = startM; dm <= endM; dm += 50) {
+        const wy = 54 + dm * PIXELS_PER_METER;
+        const syMark = (wy - cy) * sy;
+        if (syMark < 118 || syMark > this.cssH - 135) continue;
+        ctx.beginPath();
+        ctx.moveTo(0, syMark);
+        ctx.lineTo(14, syMark);
+        ctx.stroke();
+        ctx.fillText(`${dm}m`, 18, syMark + 4);
+      }
+      ctx.restore();
     }
-    ctx.restore();
 
-    // 7c) Diegetic Crush-Pressure Arc directly around Bathyscaphe
-    const pRatioDiegetic = depthM / Math.max(100, this.pressureRatingM);
+    // 7c) Diegetic Crush-Pressure Arc around Bathyscaphe
+    const pRatioDiegetic = this.mode === 'gauntlet' ? 0 : depthM / Math.max(100, this.pressureRatingM);
     if (pRatioDiegetic > 0.78) {
       ctx.save();
       const dangerCol = pRatioDiegetic > 1.0 ? '#FF4828' : '#FFA828';
@@ -2299,31 +2962,21 @@ export class DiveEngine {
       ctx.restore();
     }
 
-    // 7d) Non-Intrusive First-Dive Inline Hint
-    if (this.oresMined === 0 && this.elapsedSec < 12 && this.save.stats.totalDives === 0) {
-      ctx.save();
-      ctx.font = '800 12px system-ui, -apple-system, sans-serif';
-      ctx.textAlign = 'center';
-      const hintY = Math.min(this.cssH - 150, subScrY + 64);
-      ctx.fillStyle = 'rgba(5, 22, 34, 0.88)';
-      ctx.fillRect(subScrX - 136, hintY - 15, 272, 24);
-      ctx.strokeStyle = '#C48E24';
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(subScrX - 136, hintY - 15, 272, 24);
-      ctx.fillStyle = '#FFF5D0';
-      ctx.fillText('DRAG TO PILOT · HOLD HARPOON · PURGE SHIELD', subScrX, hintY + 1);
-      ctx.restore();
-    }
-
-    // 8) Glass-Stress Crack Overlay
-    const pressureRatio = depthM / Math.max(100, this.pressureRatingM);
+    // 8) Glass-Stress Cracks & Low-Hull Condensation Vignette
     const hullLow = 1 - this.hull / Math.max(1, this.maxHull);
-    const crackIntensity = Math.max(0, Math.max((pressureRatio - 0.88) * 1.8, (hullLow - 0.62) * 1.7));
+    const crackIntensity = Math.max(0, Math.max((pRatioDiegetic - 0.88) * 1.8, (hullLow - 0.65) * 1.8));
     if (crackIntensity > 0.05) {
       ctx.save();
-      const alpha = Math.min(0.78, crackIntensity);
+      const alpha = Math.min(0.82, crackIntensity);
+      // Edge condensation frost vignette
+      const vig = ctx.createRadialGradient(this.cssW * 0.5, this.cssH * 0.5, this.cssW * 0.34, this.cssW * 0.5, this.cssH * 0.5, this.cssH * 0.68);
+      vig.addColorStop(0, 'rgba(0,0,0,0)');
+      vig.addColorStop(1, pRatioDiegetic > 1.0 ? `rgba(210, 48, 22, ${alpha * 0.42})` : `rgba(145, 226, 240, ${alpha * 0.32})`);
+      ctx.fillStyle = vig;
+      ctx.fillRect(0, 0, this.cssW, this.cssH);
+
       ctx.strokeStyle = `rgba(222, 248, 255, ${alpha})`;
-      ctx.lineWidth = 1.8;
+      ctx.lineWidth = 1.9;
       const corners = [
         [0, 0, 1, 1],
         [this.cssW, 0, -1, 1],
@@ -2333,29 +2986,30 @@ export class DiveEngine {
       for (const [ox, oy, dx, dy] of corners) {
         ctx.beginPath();
         ctx.moveTo(ox, oy);
-        ctx.lineTo(ox + dx * 52 * alpha, oy + dy * 42 * alpha);
-        ctx.lineTo(ox + dx * 92 * alpha, oy + dy * 30 * alpha);
-        ctx.moveTo(ox + dx * 52 * alpha, oy + dy * 42 * alpha);
-        ctx.lineTo(ox + dx * 66 * alpha, oy + dy * 88 * alpha);
+        ctx.lineTo(ox + dx * 56 * alpha, oy + dy * 44 * alpha);
+        ctx.lineTo(ox + dx * 96 * alpha, oy + dy * 30 * alpha);
+        ctx.moveTo(ox + dx * 56 * alpha, oy + dy * 44 * alpha);
+        ctx.lineTo(ox + dx * 68 * alpha, oy + dy * 90 * alpha);
         ctx.stroke();
-      }
-      if (pressureRatio > 1.0) {
-        ctx.fillStyle = `rgba(225, 58, 24, ${Math.min(0.24, (pressureRatio - 1.0) * 0.35)})`;
-        ctx.fillRect(0, 0, this.cssW, this.cssH);
       }
       ctx.restore();
     }
   }
 
   private emitHud(): void {
-    const depthM = Math.max(0, (this.py - 54) / PIXELS_PER_METER);
+    const depthM =
+      this.mode === 'gauntlet'
+        ? STRATA[Math.min(4, this.gauntletWaveIdx)].minDepthM + 160
+        : Math.max(0, (this.py - 54) / PIXELS_PER_METER);
     const stratum = getStratumForDepth(depthM);
     const pressureBar = 1 + depthM / 10;
-    const pressureRatio = depthM / Math.max(100, this.pressureRatingM);
+    const pressureRatio = this.mode === 'gauntlet' ? 0.45 : depthM / Math.max(100, this.pressureRatingM);
 
-    const installedDefs = this.installedIds.map((id) => MODULE_MAP[id]).filter(Boolean);
+    const uniqueDefs = Array.from(this.moduleTiers.keys())
+      .map((id) => MODULE_MAP[id])
+      .filter(Boolean);
     const hullDef = HULL_MAP[this.save.selectedHull] ?? HULL_MAP.hull_scout;
-    const synergies = computeActiveSynergies(installedDefs, hullDef.starterTag).map((s) => ({
+    const synergies = computeActiveSynergies(uniqueDefs, hullDef.starterTag).map((s) => ({
       tag: s.tag,
       count: s.count,
       tier: s.tier,
@@ -2363,10 +3017,12 @@ export class DiveEngine {
 
     let bossActive: HudTelemetry['bossActive'] = null;
     let beaconArrowDir: number | null = null;
-    for (const e of this.entities) {
+    for (let i = 0; i < this.entities.length; i++) {
+      const e = this.entities[i];
       if (!e.alive) continue;
-      if (e.kind === 'boss' && Math.abs(e.y - this.py) < 430) {
+      if (e.kind === 'boss' && Math.abs(e.y - this.py) < 460) {
         const bs = this.bossState.get(e.id);
+        const hardpointsAlive = this.entities.filter((h) => h.alive && h.kind === 'boss_hardpoint' && h.parentBossId === e.id).length;
         bossActive = {
           name: e.bossName ?? 'Derelict Rig',
           code: e.bossCode ?? 'BOSS',
@@ -2374,6 +3030,7 @@ export class DiveEngine {
           maxHp: Math.round(e.maxHp),
           phase: bs?.phase ?? 1,
           vulnerable: bs?.mode === 'vulnerable',
+          hardpointsAlive,
         };
       } else if (e.kind === 'docking_beacon' && !e.beaconUsed) {
         const dy = e.y - this.py;
@@ -2384,7 +3041,7 @@ export class DiveEngine {
     }
 
     let warningText: string | null = null;
-    if (pressureRatio > 1.0) warningText = 'CRUSH DEPTH EXCEEDED — ASCEND NOW';
+    if (pressureRatio > 1.0) warningText = 'CRUSH OVERCLOCK (+35% CR) — HULL STRAIN!';
     else if (this.oxygen < this.maxOxygen * 0.22) warningText = 'OXYGEN RESERVE CRITICAL';
     else if (this.hull < this.maxHull * 0.25) warningText = 'HULL INTEGRITY CRITICAL';
     else if (this.inThermalPlume && this.thermalResist < 0.5) warningText = 'THERMAL PLUME HEAT WARNING';
@@ -2413,12 +3070,17 @@ export class DiveEngine {
       cargoChunks: this.cargoChunks,
       bossActive,
       nearBeacon: this.nearBeaconId !== null,
-      nearSurface: depthM < 25 && (this.oresMined > 0 || this.runCredits > 0),
+      nearRelay: this.nearRelayId !== null,
+      nearSurface: this.mode !== 'gauntlet' && depthM < 25 && (this.oresMined > 0 || this.runCredits > 0),
       beaconArrowDir,
       stratumBanner: this.stratumBanner,
       miningCombo: this.miningCombo,
       shieldActive: this.shieldTimer > 0,
       inThermalPlume: this.inThermalPlume,
+      crushOverclock: this.crushOverclock,
+      capsuleAvailable: !this.capsuleUsed && this.cargoValue > 0 && this.mode !== 'gauntlet',
+      stratumMechanic: this.mode === 'gauntlet' ? 'BOSS RUSH ARENA' : STRATUM_MECHANIC_LABELS[stratum.index - 1] ?? '',
+      gauntletWave: this.mode === 'gauntlet' ? { current: this.gauntletWaveIdx + 1, total: 5 } : null,
       warningText,
       emergencySealUsed: this.emergencySealUsed,
       fps: this.currentFps,

@@ -22,6 +22,7 @@ export interface SpriteDrawItem {
   hitFlash?: number;
   sonarGlow?: number;
   alpha?: number;
+  tintRgb?: [number, number, number];
 }
 
 export interface LightingUniforms {
@@ -92,6 +93,7 @@ uniform float u_thermalStrength;
 uniform float u_hitFlash;
 uniform float u_sonarGlow;
 uniform float u_alpha;
+uniform vec3 u_tintColor;
 
 out vec4 outColor;
 
@@ -121,6 +123,7 @@ vec3 evalSpotLamp(vec2 lampPos, vec2 fragPos, vec3 N, vec3 baseCol, float metall
 void main() {
   vec4 alb = texture(u_albedo, v_uv);
   if (alb.a < 0.04) discard;
+  alb.rgb *= u_tintColor;
 
   vec3 nSample = texture(u_normal, v_uv).rgb * 2.0 - 1.0;
   float c = cos(u_rotation);
@@ -189,6 +192,9 @@ export const SPRITE_MANIFEST: Record<string, string> = {
   hull_harvester: './assets/baked/hulls/hull_harvester',
   attach_drone_helper: './assets/baked/hulls/attach_drone_helper',
   attach_drill_spin: './assets/baked/hulls/attach_drill_spin',
+  attach_harpoon_pod: './assets/baked/hulls/attach_harpoon_pod',
+  attach_thruster_wings: './assets/baked/hulls/attach_thruster_wings',
+  attach_sonar_dome: './assets/baked/hulls/attach_sonar_dome',
   rock_reef: './assets/baked/world/rock_reef',
   rock_basalt: './assets/baked/world/rock_basalt',
   rock_freighter: './assets/baked/world/rock_freighter',
@@ -205,6 +211,9 @@ export const SPRITE_MANIFEST: Record<string, string> = {
   prop_sunken_hull: './assets/baked/world/prop_sunken_hull',
   prop_salvage_crate: './assets/baked/world/prop_salvage_crate',
   prop_thermal_vent: './assets/baked/world/prop_thermal_vent',
+  prop_cracked_wall: './assets/baked/world/prop_cracked_wall',
+  prop_relay_pod: './assets/baked/world/prop_relay_pod',
+  prop_salvage_capsule: './assets/baked/world/prop_salvage_capsule',
   hazard_naval_mine: './assets/baked/hazards/hazard_naval_mine',
   hazard_defense_turret: './assets/baked/hazards/hazard_defense_turret',
   hazard_drill_drone: './assets/baked/hazards/hazard_drill_drone',
@@ -214,6 +223,7 @@ export const SPRITE_MANIFEST: Record<string, string> = {
   boss_freighter_citadel: './assets/baked/hazards/boss_freighter_citadel',
   boss_thermal_forge: './assets/baked/hazards/boss_thermal_forge',
   boss_hadal_colossus: './assets/baked/hazards/boss_hadal_colossus',
+  boss_hardpoint: './assets/baked/bosses/boss_hardpoint',
 };
 
 export class WebGL2NormalRenderer {
@@ -296,7 +306,7 @@ export class WebGL2NormalRenderer {
         'u_albedo', 'u_normal', 'u_mask',
         'u_ambient', 'u_fogColor', 'u_lamp1', 'u_lamp2', 'u_lampDir',
         'u_lampRange', 'u_lampCosHalf', 'u_thermalPos', 'u_thermalStrength',
-        'u_hitFlash', 'u_sonarGlow', 'u_alpha',
+        'u_hitFlash', 'u_sonarGlow', 'u_alpha', 'u_tintColor',
       ];
       for (const n of uNames) {
         this.uniforms[n] = gl.getUniformLocation(prog, n);
@@ -409,17 +419,21 @@ export class WebGL2NormalRenderer {
       gl.uniform1i(this.uniforms.u_normal, 1);
       gl.uniform1i(this.uniforms.u_mask, 2);
 
+      let lastKey = '';
       for (let i = 0; i < items.length; i++) {
         const it = items[i];
         const spr = this.sprites.get(it.key);
         if (!spr || !spr.loaded) continue;
 
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, spr.albedo);
-        gl.activeTexture(gl.TEXTURE1);
-        gl.bindTexture(gl.TEXTURE_2D, spr.normal);
-        gl.activeTexture(gl.TEXTURE2);
-        gl.bindTexture(gl.TEXTURE_2D, spr.mask);
+        if (it.key !== lastKey) {
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, spr.albedo);
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, spr.normal);
+          gl.activeTexture(gl.TEXTURE2);
+          gl.bindTexture(gl.TEXTURE_2D, spr.mask);
+          lastKey = it.key;
+        }
 
         gl.uniform2f(this.uniforms.u_spritePos, it.x, it.y);
         gl.uniform1f(this.uniforms.u_spriteSize, it.size);
@@ -427,6 +441,8 @@ export class WebGL2NormalRenderer {
         gl.uniform1f(this.uniforms.u_hitFlash, it.hitFlash ?? 0);
         gl.uniform1f(this.uniforms.u_sonarGlow, it.sonarGlow ?? 0);
         gl.uniform1f(this.uniforms.u_alpha, it.alpha ?? 1);
+        const tint = it.tintRgb ?? [1, 1, 1];
+        gl.uniform3f(this.uniforms.u_tintColor, tint[0], tint[1], tint[2]);
 
         gl.drawArrays(gl.TRIANGLES, 0, 6);
       }

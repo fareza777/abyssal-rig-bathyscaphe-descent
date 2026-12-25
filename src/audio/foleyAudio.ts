@@ -5,7 +5,17 @@
  * metallic hull clangs, pressure creaks, pure non-musical piezoelectric sonar pulses, and English VO callouts.
  */
 
-export type VoiceCalloutKey = 'vo_launch' | 'vo_boss_alert' | 'vo_crush_warning' | 'vo_extract';
+export type VoiceCalloutKey =
+  | 'vo_launch'
+  | 'vo_boss_alert'
+  | 'vo_crush_warning'
+  | 'vo_extract'
+  | 'vo_capsule'
+  | 'vo_act1'
+  | 'vo_act2'
+  | 'vo_act3'
+  | 'vo_act4'
+  | 'vo_act5';
 
 class FoleyAudioEngine {
   private ctx: AudioContext | null = null;

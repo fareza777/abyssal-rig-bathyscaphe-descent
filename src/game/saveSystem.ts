@@ -35,12 +35,15 @@ export function createDefaultSave(): SaveDataV1 {
     contracts: generateContracts(0, 0),
     contractsCompletedCount: 0,
     hullMastery: {},
+    selectedLivery: 'survey_yellow',
+    campaignClaimedActs: [],
     settings: {
       theme: 'light', // F7 Developer Standard: Light Mode Default!
       sfxEnabled: true,
       ambientEnabled: true,
       hapticsEnabled: true,
       controlStyle: 'joystick',
+      fpsMode: '60',
     },
     stats: {
       totalDives: 0,
@@ -56,6 +59,9 @@ export function createDefaultSave(): SaveDataV1 {
       ascensionUnlocked: 1,
       dailyBestScore: 0,
       endlessBestDepthM: 0,
+      vaultsBreached: 0,
+      relaysActivated: 0,
+      gauntletBestWave: 0,
     },
     permanentUpgrades: {
       hullReinforcement: 0,
@@ -85,6 +91,8 @@ function mergeWithDefaults(raw: Partial<SaveDataV1> | null | undefined): SaveDat
     contracts: Array.isArray(raw.contracts) && raw.contracts.length > 0 ? raw.contracts : def.contracts,
     contractsCompletedCount: Number.isFinite(raw.contractsCompletedCount) ? raw.contractsCompletedCount! : 0,
     hullMastery: raw.hullMastery && typeof raw.hullMastery === 'object' ? raw.hullMastery : {},
+    selectedLivery: raw.selectedLivery ?? 'survey_yellow',
+    campaignClaimedActs: Array.isArray(raw.campaignClaimedActs) ? raw.campaignClaimedActs : [],
     settings: { ...def.settings, ...(raw.settings ?? {}) },
     stats: { ...def.stats, ...(raw.stats ?? {}) },
     permanentUpgrades: { ...def.permanentUpgrades, ...(raw.permanentUpgrades ?? {}) },

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
+import { ObjectPool, SpatialHashGrid } from '../engine/spatialGrid';
 import { hashSeedString, TrenchWorldGenerator, type WorldEntity } from '../engine/worldGen';
+import { CAMPAIGN_ACTS, HULL_LIVERIES } from './campaign';
 import { MODULE_CATALOG } from './catalog';
 import { computeResearchRank, generateContracts, getUpgradeCost, REFINERY_RATES } from './economy';
 import { computeOfflineReward, createDefaultSave } from './saveSystem';
@@ -57,6 +59,14 @@ describe('Abyssal Rig Catalog, Synergies & Compliance', () => {
     for (const a of ACHIEVEMENTS) {
       expect(a.title).not.toMatch(banned);
       expect(a.description).not.toMatch(banned);
+    }
+    for (const act of CAMPAIGN_ACTS) {
+      expect(act.title).not.toMatch(banned);
+      expect(act.briefing).not.toMatch(banned);
+    }
+    for (const liv of HULL_LIVERIES) {
+      expect(liv.name).not.toMatch(banned);
+      expect(liv.unlockRequirementText).not.toMatch(banned);
     }
   });
 
@@ -128,5 +138,39 @@ describe('Abyssal Rig Catalog, Synergies & Compliance', () => {
     expect(lvl5.credits).toBeLessThan(lvl0.credits * 10);
     expect(REFINERY_RATES.alloyToCreditsOut).toBeGreaterThan(0);
     expect(REFINERY_RATES.creditsToAlloyOut).toBeGreaterThan(0);
+  });
+
+  it('verifies pro-grade SpatialHashGrid, ObjectPool, Campaign, Liveries & Gauntlet Boss Hardpoints', () => {
+    // Spatial Hash Grid accuracy & deduplication
+    const grid = new SpatialHashGrid<{ id: number; x: number; y: number; radius: number; alive: boolean }>(100);
+    const items = [
+      { id: 1, x: 120, y: 120, radius: 30, alive: true },
+      { id: 2, x: 160, y: 140, radius: 25, alive: true },
+      { id: 3, x: 900, y: 900, radius: 25, alive: true },
+    ];
+    grid.rebuild(items, 0, 1000);
+    const near = grid.queryRadius(130, 130, 80);
+    expect(near.map((n) => n.id).sort()).toEqual([1, 2]);
+
+    // Zero-allocation Object Pool
+    const pool = new ObjectPool(4, () => ({ active: false, v: 0 }));
+    for (let i = 0; i < 6; i++) {
+      const slot = pool.acquire();
+      slot.v = i;
+    }
+    expect(pool.activeCount()).toBe(4);
+    pool.resetAll();
+    expect(pool.activeCount()).toBe(0);
+
+    // 5-Act Campaign & 5 Industrial Liveries
+    expect(CAMPAIGN_ACTS.length).toBe(5);
+    expect(HULL_LIVERIES.length).toBe(5);
+
+    // Deep-Core Gauntlet Boss Rush wave spawns Boss + 2 Destructible Hardpoints
+    const gGen = new TrenchWorldGenerator(42, 'gauntlet', 1);
+    const gEnts: WorldEntity[] = [];
+    const boss = gGen.spawnGauntletWave(0, gEnts);
+    const pods = gEnts.filter((e) => e.kind === 'boss_hardpoint' && e.parentBossId === boss.id);
+    expect(pods.length).toBe(2);
   });
 });

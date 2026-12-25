@@ -129,7 +129,14 @@ export interface HullDef {
   starterTag: SynergyTag;
 }
 
-export type DiveMode = 'expedition' | 'daily' | 'endless';
+export type DiveMode = 'expedition' | 'daily' | 'endless' | 'gauntlet';
+
+export type HullLiveryId =
+  | 'survey_yellow'
+  | 'coastguard_orange'
+  | 'arctic_white'
+  | 'titanium_matte'
+  | 'vintage_brass';
 
 export interface GameSettings {
   theme: ThemeMode;
@@ -137,6 +144,7 @@ export interface GameSettings {
   ambientEnabled: boolean;
   hapticsEnabled: boolean;
   controlStyle: 'joystick' | 'follow';
+  fpsMode?: '60' | '30';
 }
 
 export interface AchievementDef {
@@ -162,6 +170,9 @@ export interface PlayerStats {
   ascensionUnlocked: number;
   dailyBestScore: number;
   endlessBestDepthM: number;
+  vaultsBreached: number;
+  relaysActivated: number;
+  gauntletBestWave: number;
 }
 
 export interface DiveContract {
@@ -197,6 +208,8 @@ export interface SaveDataV1 {
   contracts: DiveContract[];
   contractsCompletedCount: number;
   hullMastery: Partial<Record<HullId, number>>; // 0..5 mastery stars per hull
+  selectedLivery: HullLiveryId;
+  campaignClaimedActs: number[];
   settings: GameSettings;
   stats: PlayerStats;
   permanentUpgrades: {
@@ -239,14 +252,27 @@ export interface HudTelemetry {
   activeSynergies: Array<{ tag: SynergyTag; count: number; tier: number }>;
   installedModules: string[];
   cargoChunks: CargoChunkItem[];
-  bossActive: null | { name: string; code: string; hp: number; maxHp: number; phase: 1 | 2; vulnerable: boolean };
+  bossActive: null | {
+    name: string;
+    code: string;
+    hp: number;
+    maxHp: number;
+    phase: 1 | 2;
+    vulnerable: boolean;
+    hardpointsAlive: number;
+  };
   nearBeacon: boolean;
+  nearRelay: boolean;
   nearSurface: boolean;
   beaconArrowDir: number | null;
   stratumBanner: { index: number; name: string; depthLabel: string } | null;
   miningCombo: number;
   shieldActive: boolean;
   inThermalPlume: boolean;
+  crushOverclock: boolean;
+  capsuleAvailable: boolean;
+  stratumMechanic: string;
+  gauntletWave: { current: number; total: number } | null;
   warningText: string | null;
   emergencySealUsed: boolean;
   fps: number;

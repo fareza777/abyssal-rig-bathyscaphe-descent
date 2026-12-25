@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { foleyAudio } from '../audio/foleyAudio';
-import { type BeaconChoiceState, DiveEngine } from '../engine/diveEngine';
+import { type BeaconChoiceState, DiveEngine, type RelayEventState } from '../engine/diveEngine';
 import { SYNERGY_MAP } from '../game/synergies';
 import type { DiveMode, HudTelemetry, OreId, RunSummary, SaveDataV1 } from '../game/types';
 import { f7Bridge } from '../native/f7Bridge';
@@ -26,6 +26,9 @@ interface DiveScreenProps {
       turretsDisabled: number;
       beaconsDocked: number;
       cratesBroken: number;
+      vaultsBreached: number;
+      relaysActivated: number;
+      gauntletWavesCleared: number;
       installedModules: string[];
     }
   ) => void;
@@ -55,12 +58,17 @@ const INITIAL_HUD: HudTelemetry = {
   cargoChunks: [],
   bossActive: null,
   nearBeacon: false,
+  nearRelay: false,
   nearSurface: false,
   beaconArrowDir: null,
   stratumBanner: null,
   miningCombo: 0,
-  inThermalPlume: false,
   shieldActive: false,
+  inThermalPlume: false,
+  crushOverclock: false,
+  capsuleAvailable: false,
+  stratumMechanic: 'CROSS-CURRENT DRIFT',
+  gauntletWave: null,
   warningText: null,
   emergencySealUsed: false,
   fps: 60,
@@ -84,11 +92,19 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
   const [hud, setHud] = useState<HudTelemetry>(INITIAL_HUD);
   const [paused, setPaused] = useState(false);
   const [beaconState, setBeaconState] = useState<BeaconChoiceState | null>(null);
+  const [relayState, setRelayState] = useState<RelayEventState | null>(null);
   const [emergencyReason, setEmergencyReason] = useState<string | null>(null);
   const [adBusy, setAdBusy] = useState(false);
 
-  const joyOrigin = useRef<{ x: number; y: number; pointerId: number } | null>(null);
-  const [joyKnob, setJoyKnob] = useState<{ dx: number; dy: number; active: boolean }>({ dx: 0, dy: 0, active: false });
+  // Floating Dynamic Thumb-Joystick state (centers smoothly wherever left thumb touches!)
+  const joyOrigin = useRef<{ x: number; y: number; localX: number; localY: number; pointerId: number } | null>(null);
+  const [joyState, setJoyState] = useState<{
+    dx: number;
+    dy: number;
+    active: boolean;
+    anchorX: number | null;
+    anchorY: number | null;
+  }>({ dx: 0, dy: 0, active: false, anchorX: null, anchorY: null });
 
   useEffect(() => {
     void f7Bridge.setBannerVisible(false);
@@ -97,11 +113,13 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
     const engine = new DiveEngine(bgRef.current, glRef.current, fxRef.current, save, mode, startDepthM, {
       onHudUpdate: (h) => setHud(h),
       onBeaconOpen: (st) => setBeaconState(st),
+      onRelayOpen: (st) => setRelayState(st),
       onEmergencyOffer: (reason) => setEmergencyReason(reason),
       onRunEnd: (summary) => {
         onFinishRun(summary, engine.getRunStatsDelta());
       },
       onDiscoverOre,
+      onDiscoverModule: onModuleInstalled,
       onBossDefeated,
     });
     engineRef.current = engine;
@@ -125,16 +143,19 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
 
   const handleViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     foleyAudio.unlock();
-    if (paused || beaconState || emergencyReason) return;
+    if (paused || beaconState || relayState || emergencyReason) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const lx = e.clientX - rect.left;
+    const ly = e.clientY - rect.top;
+
     if (save.settings.controlStyle === 'follow') {
-      const rect = e.currentTarget.getBoundingClientRect();
-      engineRef.current?.setFollowPointer(e.clientX - rect.left, e.clientY - rect.top);
+      engineRef.current?.setFollowPointer(lx, ly);
       return;
     }
     if (joyOrigin.current) return;
-    joyOrigin.current = { x: e.clientX, y: e.clientY, pointerId: e.pointerId };
+    joyOrigin.current = { x: e.clientX, y: e.clientY, localX: lx, localY: ly, pointerId: e.pointerId };
     e.currentTarget.setPointerCapture(e.pointerId);
-    setJoyKnob({ dx: 0, dy: 0, active: true });
+    setJoyState({ dx: 0, dy: 0, active: true, anchorX: lx, anchorY: ly });
   };
 
   const handleViewportPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -154,8 +175,11 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
       dx = (dx / dist) * maxR;
       dy = (dy / dist) * maxR;
     }
-    setJoyKnob({ dx, dy, active: true });
-    engineRef.current?.setJoystick(dx / maxR, dy / maxR);
+    // Adaptive 6px deadzone prevents thumb tremor drift
+    const normX = dist < 6 ? 0 : dx / maxR;
+    const normY = dist < 6 ? 0 : dy / maxR;
+    setJoyState({ dx, dy, active: true, anchorX: orig.localX, anchorY: orig.localY });
+    engineRef.current?.setJoystick(normX, normY);
   };
 
   const handleViewportPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -165,7 +189,7 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
     }
     if (joyOrigin.current && joyOrigin.current.pointerId === e.pointerId) {
       joyOrigin.current = null;
-      setJoyKnob({ dx: 0, dy: 0, active: false });
+      setJoyState({ dx: 0, dy: 0, active: false, anchorX: null, anchorY: null });
       engineRef.current?.setJoystick(0, 0);
     }
   };
@@ -186,7 +210,7 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
       const extra = engineRef.current.rollModuleChoices(
         Math.min(5, hud.stratumIndex + 1),
         1,
-        beaconState.choices.map((c) => c.id)
+        beaconState.choices.map((c) => c.module.id)
       );
       if (extra.length > 0) {
         setBeaconState({
@@ -309,12 +333,30 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
           </div>
         </div>
 
-        {/* Stratum Nameplate + Combo / Beacon Radar */}
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, padding: '0 2px' }}>
-          <span className="brass-strip" style={{ fontSize: 11 }}>
-            S{hud.stratumIndex} · {hud.stratumName}
+        {/* Stratum Nameplate + Active Status Pills */}
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, padding: '0 2px', flexWrap: 'wrap' }}>
+          <span className="brass-strip" style={{ fontSize: 10.5 }}>
+            {hud.gauntletWave
+              ? `GAUNTLET ${hud.gauntletWave.current}/${hud.gauntletWave.total} · ${hud.stratumName}`
+              : `S${hud.stratumIndex} · ${hud.stratumName}`}
           </span>
           <div style={{ display: 'flex', gap: 5, alignItems: 'center' }}>
+            {hud.crushOverclock && (
+              <span
+                style={{
+                  background: 'rgba(130, 34, 12, 0.94)',
+                  border: '1.5px solid #FF9A3C',
+                  borderRadius: 6,
+                  padding: '2px 6px',
+                  fontSize: 10.5,
+                  fontWeight: 900,
+                  color: '#FFE27A',
+                  fontFamily: 'var(--font-mono)',
+                }}
+              >
+                +35% CR
+              </span>
+            )}
             {hud.shieldActive && (
               <span
                 style={{
@@ -345,7 +387,7 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
                   fontFamily: 'var(--font-mono)',
                 }}
               >
-                STREAK x{hud.miningCombo}
+                x{hud.miningCombo}
               </span>
             )}
             {hud.beaconArrowDir !== null && !hud.nearBeacon && (
@@ -373,9 +415,9 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
               background: 'rgba(186, 30, 14, 0.92)',
               border: '2px solid #FFC45A',
               borderRadius: 8,
-              padding: '6px 12px',
+              padding: '5px 10px',
               textAlign: 'center',
-              fontSize: 13,
+              fontSize: 12,
               fontWeight: 900,
               letterSpacing: '0.06em',
               color: '#FFFDF5',
@@ -395,8 +437,8 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
               padding: '7px 11px',
             }}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 900, color: '#FFD980' }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, fontSize: 12, fontWeight: 900, color: '#FFD980' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 }}>
                 <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{hud.bossActive.name}</span>
                 <span
                   style={{
@@ -411,6 +453,21 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
                 >
                   P{hud.bossActive.phase}
                 </span>
+                {hud.bossActive.hardpointsAlive > 0 && (
+                  <span
+                    style={{
+                      fontSize: 10,
+                      padding: '1px 5px',
+                      borderRadius: 4,
+                      background: 'rgba(24, 96, 124, 0.9)',
+                      color: '#80FCFF',
+                      fontFamily: 'var(--font-mono)',
+                      flexShrink: 0,
+                    }}
+                  >
+                    PODS:{hud.bossActive.hardpointsAlive}
+                  </span>
+                )}
               </div>
               <span style={{ fontFamily: 'var(--font-mono)', flexShrink: 0, color: hud.bossActive.vulnerable ? '#72FAFF' : '#FFD980' }}>
                 {hud.bossActive.vulnerable ? 'VULNERABLE 1.5x!' : `${hud.bossActive.hp} / ${hud.bossActive.maxHp}`}
@@ -434,10 +491,10 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
         )}
       </div>
 
-      {/* ANIMATED STRATUM TRANSITION BANNER */}
+      {/* ANIMATED STRATUM / GAUNTLET TRANSITION BANNER */}
       {hud.stratumBanner && (
         <div
-          key={`st-${hud.stratumBanner.index}`}
+          key={`st-${hud.stratumBanner.index}-${hud.stratumBanner.name}`}
           className="stratum-banner-tween"
           style={{
             position: 'absolute',
@@ -450,25 +507,28 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
             borderRadius: 10,
             padding: '8px 18px',
             textAlign: 'center',
-            minWidth: 230,
+            minWidth: 235,
             boxShadow: '0 8px 24px rgba(0,0,0,0.6)',
           }}
         >
           <div style={{ fontSize: 11, fontWeight: 800, color: '#5BF0FF', letterSpacing: '0.12em', fontFamily: 'var(--font-mono)' }}>
-            STRATUM {hud.stratumBanner.index} · {hud.stratumBanner.depthLabel}
+            {hud.stratumBanner.depthLabel}
           </div>
           <div style={{ fontSize: 17, fontWeight: 900, color: '#FFFDF5', letterSpacing: '0.04em', marginTop: 2 }}>
             {hud.stratumBanner.name}
           </div>
+          <div style={{ fontSize: 10, fontWeight: 800, color: '#FFE082', letterSpacing: '0.08em', marginTop: 2 }}>
+            {hud.stratumMechanic}
+          </div>
         </div>
       )}
 
-      {/* RIGHT PRESSURIZED GLASS CARGO HOPPER + SYNERGY PILLS */}
+      {/* RIGHT PRESSURIZED GLASS CARGO HOPPER + SALVAGE CAPSULE + SYNERGY PILLS */}
       <div
         style={{
           position: 'absolute',
           right: 8,
-          top: hud.bossActive ? 'calc(184px + var(--safe-top))' : 'calc(126px + var(--safe-top))',
+          top: `calc(${126 + (hud.bossActive ? 60 : 0) + (hud.warningText ? 36 : 0)}px + var(--safe-top))`,
           transition: 'top 180ms ease',
           display: 'flex',
           flexDirection: 'column',
@@ -484,6 +544,20 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
           cargoValue={hud.cargoValue}
           chunks={hud.cargoChunks}
         />
+
+        {/* Deployable Salvage Capsule (1x per Dive — banks cargo & sheds weight immediately!) */}
+        {hud.capsuleAvailable && (
+          <button
+            type="button"
+            className="brass-btn"
+            style={{ padding: '5px 8px', fontSize: 10, pointerEvents: 'auto', borderRadius: 7 }}
+            onPointerDown={(e) => e.stopPropagation()}
+            onClick={() => engineRef.current?.launchSalvageCapsule()}
+          >
+            BUOY +{hud.cargoValue}
+          </button>
+        )}
+
         {hud.activeSynergies.slice(0, 3).map((s) => (
           <div
             key={s.tag}
@@ -504,13 +578,13 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
         ))}
       </div>
 
-      {/* CONTEXTUAL BEACON DOCK / SURFACE HOIST TRIGGER */}
-      {(hud.nearBeacon || hud.nearSurface) && !beaconState && !paused && (
+      {/* CONTEXTUAL BEACON DOCK / RELAY POD / SURFACE HOIST TRIGGER */}
+      {(hud.nearBeacon || hud.nearRelay || hud.nearSurface) && !beaconState && !relayState && !paused && (
         <div
           style={{
             position: 'absolute',
             left: '50%',
-            bottom: 'calc(158px + var(--safe-bottom))',
+            bottom: 'calc(154px + var(--safe-bottom))',
             transform: 'translateX(-50%)',
             zIndex: 20,
           }}
@@ -523,7 +597,17 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
               onPointerDown={(e) => e.stopPropagation()}
               onClick={() => engineRef.current?.dockAtNearbyBeacon()}
             >
-              DOCK BEACON · BANK & MODULE
+              DOCK BEACON · BANK &amp; MODULE
+            </button>
+          ) : hud.nearRelay ? (
+            <button
+              type="button"
+              className="brass-btn brass-btn-hero"
+              style={{ padding: '12px 20px', fontSize: 14, whiteSpace: 'nowrap' }}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={() => engineRef.current?.openNearbyRelay()}
+            >
+              TAP SUNKEN RELAY POD
             </button>
           ) : (
             <button
@@ -533,145 +617,213 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
               onPointerDown={(e) => e.stopPropagation()}
               onClick={() => engineRef.current?.extractNow('Clean Surface Barge Extraction')}
             >
-              HOIST EXTRACT (+25% BONUS)
+              HOIST EXTRACT (+30% BONUS)
             </button>
           )}
         </div>
       )}
 
-      {/* BOTTOM ERGONOMIC CONTROLS: 1-FINGER THUMB THRUSTER + 3 CUSTOM 3D ICON TRIGGERS */}
+      {/* FLOATING DYNAMIC THUMB-THRUSTER BASE (centers at touch point when dragging, rests bottom-left when idle!) */}
       <div
         style={{
           position: 'absolute',
-          left: 0,
-          right: 0,
-          bottom: 0,
-          padding: '8px 12px calc(14px + var(--safe-bottom))',
+          left: joyState.active && joyState.anchorX !== null ? joyState.anchorX - 56 : 12,
+          top: joyState.active && joyState.anchorY !== null ? joyState.anchorY - 56 : undefined,
+          bottom: joyState.active && joyState.anchorY !== null ? undefined : 'calc(14px + var(--safe-bottom))',
+          width: 112,
+          height: 112,
+          borderRadius: '50%',
+          border: `2.5px solid ${joyState.active ? 'rgba(92, 248, 255, 0.88)' : 'rgba(214, 164, 58, 0.72)'}`,
+          background: 'radial-gradient(circle, rgba(10,36,52,0.46) 0%, rgba(5,20,30,0.78) 100%)',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          pointerEvents: 'none',
+          zIndex: 15,
+          opacity: joyState.active ? 1 : 0.84,
+        }}
+      >
+        <span
+          style={{
+            position: 'absolute',
+            bottom: 6,
+            fontSize: 10,
+            fontWeight: 900,
+            letterSpacing: '0.07em',
+            color: 'rgba(235,250,255,0.78)',
+          }}
+        >
+          {save.settings.controlStyle === 'follow' ? 'FOLLOW' : 'THRUST'}
+        </span>
+        <div
+          style={{
+            width: 46,
+            height: 46,
+            borderRadius: '50%',
+            backgroundImage: "url('./assets/baked/ui/ui_rotary_knob.png')",
+            backgroundSize: 'cover',
+            transform: `translate(${joyState.dx * 0.72}px, ${joyState.dy * 0.72}px) scale(${joyState.active ? 1.08 : 1})`,
+            transition: joyState.active ? 'none' : 'transform 140ms cubic-bezier(0.22, 1.3, 0.36, 1)',
+            boxShadow: '0 4px 12px rgba(0,0,0,0.55)',
+          }}
+        />
+      </div>
+
+      {/* BOTTOM-RIGHT 3 CUSTOM 3D ICON TRIGGERS */}
+      <div
+        style={{
+          position: 'absolute',
+          right: 12,
+          bottom: 'calc(14px + var(--safe-bottom))',
           display: 'flex',
           alignItems: 'flex-end',
-          justifyContent: 'space-between',
-          pointerEvents: 'none',
+          gap: 8,
+          pointerEvents: 'auto',
           zIndex: 15,
         }}
       >
-        <div
-          style={{
-            position: 'relative',
-            width: 112,
-            height: 112,
-            borderRadius: '50%',
-            border: '2.5px solid rgba(214, 164, 58, 0.78)',
-            background: 'radial-gradient(circle, rgba(10,36,52,0.48) 0%, rgba(5,20,30,0.78) 100%)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-          }}
-        >
-          <span
-            style={{
-              position: 'absolute',
-              bottom: 6,
-              fontSize: 10,
-              fontWeight: 900,
-              letterSpacing: '0.07em',
-              color: 'rgba(235,250,255,0.78)',
-            }}
-          >
-            {save.settings.controlStyle === 'follow' ? 'FOLLOW' : 'THRUST'}
-          </span>
-          <div
-            style={{
-              width: 46,
-              height: 46,
-              borderRadius: '50%',
-              backgroundImage: "url('./assets/baked/ui/ui_rotary_knob.png')",
-              backgroundSize: 'cover',
-              transform: `translate(${joyKnob.dx * 0.72}px, ${joyKnob.dy * 0.72}px) scale(${joyKnob.active ? 1.08 : 1})`,
-              transition: joyKnob.active ? 'none' : 'transform 140ms cubic-bezier(0.22, 1.3, 0.36, 1)',
-              boxShadow: '0 4px 12px rgba(0,0,0,0.55)',
-            }}
-          />
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8, pointerEvents: 'auto' }}>
-          <RotaryTriggerButton
-            icon="gui_sonar"
-            label="SONAR"
-            cooldownRatio={hud.sonarCooldownRatio}
-            variant="teal"
-            onPress={() => engineRef.current?.triggerSonar()}
-          />
-          <RotaryTriggerButton
-            icon="gui_harpoon"
-            label="FIRE"
-            cooldownRatio={hud.weaponCooldownRatio}
-            variant="gold"
-            onPress={() => engineRef.current?.setHoldingFire(true)}
-            onRelease={() => engineRef.current?.setHoldingFire(false)}
-          />
-          <RotaryTriggerButton
-            icon="gui_ballast"
-            label="PURGE"
-            cooldownRatio={hud.ballastCooldownRatio}
-            variant="amber"
-            activeGlow={hud.shieldActive}
-            onPress={() => engineRef.current?.triggerBallastPurge()}
-          />
-        </div>
+        <RotaryTriggerButton
+          icon="gui_sonar"
+          label="SONAR"
+          cooldownRatio={hud.sonarCooldownRatio}
+          variant="teal"
+          onPress={() => engineRef.current?.triggerSonar()}
+        />
+        <RotaryTriggerButton
+          icon="gui_harpoon"
+          label="FIRE"
+          cooldownRatio={hud.weaponCooldownRatio}
+          variant="gold"
+          onPress={() => engineRef.current?.setHoldingFire(true)}
+          onRelease={() => engineRef.current?.setHoldingFire(false)}
+        />
+        <RotaryTriggerButton
+          icon="gui_ballast"
+          label="PURGE"
+          cooldownRatio={hud.ballastCooldownRatio}
+          variant="amber"
+          activeGlow={hud.shieldActive}
+          onPress={() => engineRef.current?.triggerBallastPurge()}
+        />
       </div>
 
-      {/* DOCKING BEACON MODULE DRAFT & EXTRACTION CONSOLE */}
+      {/* MID-DIVE TACTICAL RELAY POD EVENT MODAL (2 Engineering Choices) */}
+      {relayState && (
+        <div className="modal-backdrop" onPointerDown={(e) => e.stopPropagation()}>
+          <div className="marine-plate" style={{ padding: 17, width: '100%' }}>
+            <div className="brass-strip" style={{ marginBottom: 8 }}>
+              SUNKEN RESEARCH RELAY · {relayState.depthM}M
+            </div>
+            <h3 style={{ margin: '0 0 6px', fontSize: 18, color: 'var(--ink-primary)' }}>Autonomous Telemetry Relay</h3>
+            <p className="justified-copy" style={{ margin: '0 0 14px', color: 'var(--ink-secondary)' }}>
+              An intact oceanographic relay pod is transmitting on backup power. Choose how to interface with its sealed core before moving deeper:
+            </p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
+              <button
+                type="button"
+                className="brass-btn"
+                onClick={() => {
+                  setRelayState(null);
+                  engineRef.current?.resolveRelayChoice('data');
+                }}
+              >
+                <GuiIcon name="gui_credits" size={20} />
+                <span>EXTRACT DATA CORE (+{relayState.dataCredits} CR + BLUEPRINT)</span>
+              </button>
+              <button
+                type="button"
+                className="brass-btn brass-btn-teal"
+                onClick={() => {
+                  setRelayState(null);
+                  engineRef.current?.resolveRelayChoice('power');
+                }}
+              >
+                <GuiIcon name="gui_shield" size={20} />
+                <span>SIPHON RESERVE CELL (FULL O2 · BAT · +42% HULL)</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* DOCKING BEACON / GAUNTLET MODULE DRAFT WITH SYNERGY PREVIEW & MK-II/III OVERCLOCK */}
       {beaconState && (
         <div className="modal-backdrop" onPointerDown={(e) => e.stopPropagation()}>
           <div className="marine-plate modal-scroll" style={{ padding: 15 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-              <span className="brass-strip">BEACON · {beaconState.depthM}M</span>
+              <span className="brass-strip">
+                {beaconState.isGauntletIntermission
+                  ? `GAUNTLET INTERMISSION → WAVE ${beaconState.gauntletNextWave}/5`
+                  : `BEACON · ${beaconState.depthM}M`}
+              </span>
               <span style={{ fontSize: 13.5, fontWeight: 900, color: 'var(--text-green)', fontFamily: 'var(--font-mono)' }}>
-                +{beaconState.bankedCredits} CR BANKED
+                +{beaconState.bankedCredits} CR
               </span>
             </div>
             <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--ink-secondary)', marginBottom: 10 }}>
-              O2 & Battery refilled · +42% Hull patched · Pick 1 Module or Extract:
+              O2 &amp; Battery refilled · Hull patched · Pick 1 Module (or Overclock to MK-II/III):
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {beaconState.choices.map((mod) => (
-                <button
-                  key={mod.id}
-                  type="button"
-                  onClick={() => handlePickModule(mod.id)}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 10,
-                    padding: 10,
-                    borderRadius: 10,
-                    border: '2px solid var(--brass-main)',
-                    background: 'var(--bg-plate-alt)',
-                    color: 'var(--ink-primary)',
-                    textAlign: 'left',
-                    cursor: 'pointer',
-                  }}
-                >
-                  <ModuleAtlasIcon category={mod.category} atlasIndex={mod.atlasIndex} size={50} rarity={mod.rarity} />
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, alignItems: 'center' }}>
-                      <strong style={{ fontSize: 14.5 }}>{mod.name}</strong>
-                      <span className={`tag-pill rarity-${mod.rarity}`}>{mod.rarity}</span>
+              {beaconState.choices.map((ch) => {
+                const mod = ch.module;
+                return (
+                  <button
+                    key={mod.id}
+                    type="button"
+                    onClick={() => handlePickModule(mod.id)}
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 10,
+                      padding: 10,
+                      borderRadius: 10,
+                      border: `2px solid ${ch.nextTier > 1 ? '#38E396' : ch.synergyUnlockHint ? '#F5BB0A' : 'var(--brass-main)'}`,
+                      background: 'var(--bg-plate-alt)',
+                      color: 'var(--ink-primary)',
+                      textAlign: 'left',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    <ModuleAtlasIcon category={mod.category} atlasIndex={mod.atlasIndex} size={50} rarity={mod.rarity} />
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, alignItems: 'center' }}>
+                        <strong style={{ fontSize: 14.5 }}>
+                          {mod.name} {ch.nextTier > 1 ? `MK-${ch.nextTier === 3 ? 'III' : 'II'}` : ''}
+                        </strong>
+                        <span className={`tag-pill rarity-${mod.rarity}`}>{mod.rarity}</span>
+                      </div>
+                      {ch.synergyUnlockHint && (
+                        <div
+                          style={{
+                            marginTop: 4,
+                            display: 'inline-block',
+                            padding: '2px 7px',
+                            borderRadius: 5,
+                            background: ch.nextTier > 1 ? 'rgba(20, 180, 110, 0.22)' : 'rgba(245, 187, 10, 0.26)',
+                            color: ch.nextTier > 1 ? 'var(--text-green)' : 'var(--text-gold)',
+                            fontSize: 11,
+                            fontWeight: 900,
+                            fontFamily: 'var(--font-mono)',
+                          }}
+                        >
+                          ★ {ch.synergyUnlockHint}
+                        </div>
+                      )}
+                      <div style={{ display: 'flex', gap: 5, marginTop: 4, flexWrap: 'wrap' }}>
+                        {mod.tags.map((t) => (
+                          <span key={t} className="tag-pill" style={{ color: SYNERGY_MAP[t].color }}>
+                            {t}
+                          </span>
+                        ))}
+                      </div>
+                      <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginTop: 4, lineHeight: 1.35 }}>
+                        {mod.description}
+                      </div>
                     </div>
-                    <div style={{ display: 'flex', gap: 5, marginTop: 4, flexWrap: 'wrap' }}>
-                      {mod.tags.map((t) => (
-                        <span key={t} className="tag-pill" style={{ color: SYNERGY_MAP[t].color }}>
-                          {t}
-                        </span>
-                      ))}
-                    </div>
-                    <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginTop: 4, lineHeight: 1.35 }}>
-                      {mod.description}
-                    </div>
-                  </div>
-                </button>
-              ))}
+                  </button>
+                );
+              })}
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 12 }}>
@@ -680,7 +832,7 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
                   {adBusy ? 'VERIFYING...' : '+1 BONUS MODULE CHOICE (AD)'}
                 </button>
               )}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: beaconState.isGauntletIntermission ? '1fr' : '1fr 1fr', gap: 8 }}>
                 <button
                   type="button"
                   className="brass-btn brass-btn-secondary"
@@ -690,19 +842,21 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
                     engineRef.current?.installModuleAndResume(null);
                   }}
                 >
-                  SKIP & DIVE
+                  {beaconState.isGauntletIntermission ? `START WAVE ${beaconState.gauntletNextWave}/5` : 'SKIP & DIVE'}
                 </button>
-                <button
-                  type="button"
-                  className="brass-btn"
-                  onClick={() => {
-                    foleyAudio.playSwitchClick();
-                    setBeaconState(null);
-                    engineRef.current?.extractNow(`Beacon Winch Extraction (${beaconState.depthM}m)`);
-                  }}
-                >
-                  EXTRACT NOW
-                </button>
+                {!beaconState.isGauntletIntermission && (
+                  <button
+                    type="button"
+                    className="brass-btn"
+                    onClick={() => {
+                      foleyAudio.playSwitchClick();
+                      setBeaconState(null);
+                      engineRef.current?.extractNow(`Beacon Winch Extraction (${beaconState.depthM}m)`);
+                    }}
+                  >
+                    EXTRACT NOW
+                  </button>
+                )}
               </div>
             </div>
           </div>
@@ -718,7 +872,7 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
             </div>
             <h3 style={{ margin: '0 0 8px', fontSize: 19, color: 'var(--text-danger)' }}>{emergencyReason}</h3>
             <p className="justified-copy" style={{ margin: '0 0 14px', color: 'var(--ink-secondary)' }}>
-              Deploy the one-time Emergency Hull Seal & Oxygen Reserve to continue diving at 72% hull, or end the dive now and recover banked credits plus 35% of carried ore.
+              Deploy the one-time Emergency Hull Seal &amp; Oxygen Reserve to continue diving at 76% hull, or end the dive now and recover banked credits plus 45% of carried ore.
             </p>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
               <button type="button" className="brass-btn brass-btn-teal" disabled={adBusy} onClick={handleEmergencySealAd}>
@@ -733,7 +887,7 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
                   engineRef.current?.finalizeFailure(r);
                 }}
               >
-                END DIVE & SALVAGE
+                END DIVE &amp; SALVAGE
               </button>
             </div>
           </div>
@@ -741,7 +895,7 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
       )}
 
       {/* PAUSE OVERLAY */}
-      {paused && !beaconState && !emergencyReason && (
+      {paused && !beaconState && !relayState && !emergencyReason && (
         <div className="modal-backdrop" onPointerDown={(e) => e.stopPropagation()}>
           <div className="marine-plate" style={{ padding: 18, width: '100%', maxWidth: 360 }}>
             <div className="brass-strip" style={{ marginBottom: 10 }}>
@@ -762,7 +916,7 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
                   engineRef.current?.finalizeFailure('Emergency Winch Abort');
                 }}
               >
-                ABORT & WINCH BACK (35% CARGO)
+                ABORT &amp; WINCH BACK (45% CARGO)
               </button>
             </div>
           </div>

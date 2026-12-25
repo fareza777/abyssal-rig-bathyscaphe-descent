@@ -5,6 +5,7 @@ import { CinematicIntro } from './components/CinematicIntro';
 import { DiveScreen } from './components/DiveScreen';
 import { DualSplashScreen } from './components/DualSplashScreen';
 import { DailyRewardsModal, OfflineRewardModal, OnboardingModal, RunSummaryModal } from './components/MetaModals';
+import { CAMPAIGN_ACTS, isCampaignActComplete } from './game/campaign';
 import { generateContracts } from './game/economy';
 import { computeOfflineReward, getTodayDateStr, loadSave, type OfflineWinchReward, writeSave } from './game/saveSystem';
 import type { DiveMode, OreId, RunSummary, SaveDataV1 } from './game/types';
@@ -138,6 +139,9 @@ export const App: React.FC = () => {
       turretsDisabled: number;
       beaconsDocked: number;
       cratesBroken: number;
+      vaultsBreached: number;
+      relaysActivated: number;
+      gauntletWavesCleared: number;
       installedModules: string[];
     }
   ) => {
@@ -184,6 +188,9 @@ export const App: React.FC = () => {
           minesCleared: prev.stats.minesCleared + delta.minesCleared,
           turretsDisabled: prev.stats.turretsDisabled + delta.turretsDisabled,
           beaconsDocked: prev.stats.beaconsDocked + delta.beaconsDocked,
+          vaultsBreached: (prev.stats.vaultsBreached ?? 0) + delta.vaultsBreached,
+          relaysActivated: (prev.stats.relaysActivated ?? 0) + delta.relaysActivated,
+          gauntletBestWave: Math.max(prev.stats.gauntletBestWave ?? 0, delta.gauntletWavesCleared),
           ascensionUnlocked: nextAscUnlocked,
           dailyBestScore: summary.dailyScore
             ? Math.max(prev.stats.dailyBestScore, summary.dailyScore)
@@ -200,6 +207,26 @@ export const App: React.FC = () => {
     setScreen('barge');
     void f7Bridge.setBannerVisible(true);
     void f7Bridge.showInterstitialIfReady(nextTotalDives);
+  };
+
+  const handleClaimCampaignAct = (actNumber: number) => {
+    updateSave((prev) => {
+      const act = CAMPAIGN_ACTS.find((a) => a.act === actNumber);
+      if (!act || prev.campaignClaimedActs.includes(actNumber) || !isCampaignActComplete(act, prev)) {
+        return prev;
+      }
+      return {
+        ...prev,
+        credits: prev.credits + act.rewardCredits,
+        scrapAlloy: prev.scrapAlloy + act.rewardScrap,
+        campaignClaimedActs: [...prev.campaignClaimedActs, actNumber],
+        selectedLivery: act.rewardLiveryId ?? prev.selectedLivery,
+        stats: {
+          ...prev.stats,
+          totalCreditsEarned: prev.stats.totalCreditsEarned + act.rewardCredits,
+        },
+      };
+    });
   };
 
   const handleClaimContract = (contractId: string) => {
@@ -272,6 +299,7 @@ export const App: React.FC = () => {
           onLaunchDive={handleLaunchDive}
           onUpdateSave={updateSave}
           onClaimContract={handleClaimContract}
+          onClaimCampaignAct={handleClaimCampaignAct}
           onOpenDaily={() => setShowDaily(true)}
           onOpenOffline={() => setShowOfflineModal(true)}
           onReplayOnboarding={() => setShowOnboarding(true)}

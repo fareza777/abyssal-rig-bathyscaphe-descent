@@ -5,6 +5,7 @@ import type { HullId, ThemeMode } from '../game/types';
 interface BargeOceanCanvasProps {
   hullId: HullId;
   theme: ThemeMode;
+  liveryCssFilter?: string;
 }
 
 interface OceanBubble {
@@ -17,11 +18,15 @@ interface OceanBubble {
 
 /**
  * Live 60 FPS Animated 3D Surface Research Barge & Underwater Bathyscaphe Hero Viewport.
- * Uses our custom Blender-rendered 3D Research Vessel (daylight marine-white fiberglass &
- * night-bridge amber glow) rocking physically inside multi-layered sunlit turquoise swells,
- * with a steel winch cable descending from the yellow A-frame crane to the equipped 3D Bathyscaphe.
+ * Features drifting maritime clouds, shimmering sunlit wave glints, our Blender-baked WebP
+ * Research Barge rocking physically in multi-layer ocean swells, swaying steel winch cable,
+ * and the player's equipped 3D Bathyscaphe rendered in their live Industrial Hull Livery!
  */
-export const BargeOceanCanvas: React.FC<BargeOceanCanvasProps> = ({ hullId, theme }) => {
+export const BargeOceanCanvas: React.FC<BargeOceanCanvasProps> = ({
+  hullId,
+  theme,
+  liveryCssFilter = 'none',
+}) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const hullImgRef = useRef<HTMLImageElement | null>(null);
   const bargeImgRef = useRef<HTMLImageElement | null>(null);
@@ -35,7 +40,7 @@ export const BargeOceanCanvas: React.FC<BargeOceanCanvasProps> = ({ hullId, them
 
   useEffect(() => {
     const barge = new Image();
-    barge.src = theme === 'dark' ? './assets/art/barge_vessel_night.png' : './assets/art/barge_vessel_day.png';
+    barge.src = theme === 'dark' ? './assets/art/barge_vessel_night.webp' : './assets/art/barge_vessel_day.webp';
     bargeImgRef.current = barge;
   }, [theme]);
 
@@ -107,6 +112,19 @@ export const BargeOceanCanvas: React.FC<BargeOceanCanvasProps> = ({ hullId, them
       ctx.fillStyle = glowG;
       ctx.fillRect(0, 0, w, waterY + 12);
 
+      // Drifting Soft Marine Clouds (Daylight) or High Horizon Mist (Night)
+      ctx.save();
+      ctx.fillStyle = isDark ? 'rgba(96, 174, 206, 0.08)' : 'rgba(255, 255, 255, 0.52)';
+      for (let c = 0; c < 3; c++) {
+        const cxCloud = ((c * 165 + t * (7 + c * 2.5)) % (w + 130)) - 65;
+        const cyCloud = waterY * (0.24 + c * 0.22);
+        ctx.beginPath();
+        ctx.ellipse(cxCloud, cyCloud, 38 + c * 10, 9 + c * 2, 0, 0, Math.PI * 2);
+        ctx.ellipse(cxCloud + 22, cyCloud - 3, 24, 8, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+
       // 2) Optical Underwater Depth Column
       const sea = ctx.createLinearGradient(0, waterY, 0, h);
       if (isDark) {
@@ -121,7 +139,7 @@ export const BargeOceanCanvas: React.FC<BargeOceanCanvasProps> = ({ hullId, them
       ctx.fillStyle = sea;
       ctx.fillRect(0, waterY, w, h - waterY);
 
-      // 3) Volumetric Underwater Light Shafts & Caustic Ribbon
+      // 3) Volumetric Underwater Light Shafts
       ctx.save();
       ctx.globalCompositeOperation = 'screen';
       for (let i = 0; i < 5; i++) {
@@ -142,7 +160,7 @@ export const BargeOceanCanvas: React.FC<BargeOceanCanvasProps> = ({ hullId, them
       }
       ctx.restore();
 
-      // 4) Dual-Layer Canyon Shelf Silhouettes Framing the Dive Trench
+      // 4) Dual-Layer Canyon Shelf Silhouettes
       ctx.fillStyle = isDark ? 'rgba(3, 13, 22, 0.78)' : 'rgba(5, 56, 74, 0.28)';
       ctx.beginPath();
       ctx.moveTo(0, waterY + 20);
@@ -164,7 +182,7 @@ export const BargeOceanCanvas: React.FC<BargeOceanCanvasProps> = ({ hullId, them
       ctx.closePath();
       ctx.fill();
 
-      // 5) Back Ocean Swell Behind the Barge Hull
+      // 5) Back Ocean Swell
       ctx.beginPath();
       ctx.moveTo(0, waterY);
       for (let x = 0; x <= w; x += 12) {
@@ -177,7 +195,7 @@ export const BargeOceanCanvas: React.FC<BargeOceanCanvasProps> = ({ hullId, them
       ctx.fillStyle = isDark ? 'rgba(14, 58, 78, 0.65)' : 'rgba(42, 206, 222, 0.62)';
       ctx.fill();
 
-      // 6) Real Blender-Rendered 3D Surface Research Barge Rocking Smoothly on Waves
+      // 6) Real Blender 3D Surface Research Barge Rocking Smoothly
       const bargeBob = Math.sin(t * 1.45) * 2.6;
       const bargeRoll = Math.sin(t * 1.1) * 0.022;
       const bargeX = w * 0.5;
@@ -185,22 +203,20 @@ export const BargeOceanCanvas: React.FC<BargeOceanCanvasProps> = ({ hullId, them
       const bargeH = bargeW * (400 / 768);
       const bargeCenterY = waterY - bargeH * 0.22 + bargeBob;
 
-      // Submersible coordinates below the winch A-frame
       const subX = w * 0.5 + Math.sin(t * 0.9) * 7;
       const subY = h * 0.64 + Math.sin(t * 1.7) * 5.5;
       const subTilt = Math.sin(t * 0.95) * 0.065;
 
-      // Braided Steel Winch Cable descending from the barge A-frame pulley
+      // Braided Steel Winch Cable with subtle hydrodynamic sway curve
       ctx.save();
       ctx.strokeStyle = isDark ? 'rgba(182, 222, 236, 0.62)' : 'rgba(22, 48, 62, 0.72)';
       ctx.lineWidth = 2.6;
       ctx.beginPath();
       ctx.moveTo(bargeX, bargeCenterY - bargeH * 0.2);
-      ctx.lineTo(subX, subY - 36);
+      ctx.quadraticCurveTo((bargeX + subX) * 0.5 + Math.sin(t * 1.3) * 4, (bargeCenterY + subY) * 0.5, subX, subY - 36);
       ctx.stroke();
       ctx.restore();
 
-      // Draw the 3D Blender Barge Vessel
       const bargeImg = bargeImgRef.current;
       if (bargeImg && bargeImg.complete && bargeImg.naturalWidth > 0) {
         ctx.save();
@@ -213,7 +229,7 @@ export const BargeOceanCanvas: React.FC<BargeOceanCanvasProps> = ({ hullId, them
         ctx.restore();
       }
 
-      // 7) Translucent Foreground Water Swell Crest Overlapping Lower Barge Hull
+      // 7) Translucent Foreground Water Swell + Sun-Glint Sparkles
       ctx.save();
       ctx.beginPath();
       ctx.moveTo(0, waterY + 2);
@@ -235,7 +251,6 @@ export const BargeOceanCanvas: React.FC<BargeOceanCanvasProps> = ({ hullId, them
       ctx.fillStyle = crestFill;
       ctx.fill();
 
-      // Crisp specular surface foam ribbon
       ctx.beginPath();
       for (let x = 0; x <= w; x += 10) {
         const wy = waterY + 2 + Math.sin(x * 0.032 + t * 2.45) * 3.1 + Math.cos(x * 0.068 - t * 1.75) * 1.5;
@@ -245,9 +260,18 @@ export const BargeOceanCanvas: React.FC<BargeOceanCanvasProps> = ({ hullId, them
       ctx.strokeStyle = isDark ? 'rgba(104, 232, 246, 0.62)' : 'rgba(255, 255, 255, 0.9)';
       ctx.lineWidth = 2.4;
       ctx.stroke();
+
+      // Sparkling surface water glints
+      ctx.fillStyle = isDark ? 'rgba(145, 240, 255, 0.45)' : 'rgba(255, 255, 255, 0.85)';
+      for (let g = 0; g < 6; g++) {
+        const gx = w * (0.12 + g * 0.15) + Math.sin(t * 1.8 + g * 2) * 10;
+        const gy = waterY + 6 + (g % 2) * 5;
+        const tw = 3 + Math.max(0, Math.sin(t * 4.5 + g * 1.9)) * 7;
+        ctx.fillRect(gx - tw * 0.5, gy, tw, 1.8);
+      }
       ctx.restore();
 
-      // 8) Sweeping Twin Volumetric Halogen Headlamp Cones from the Equipped Submersible
+      // 8) Sweeping Twin Volumetric Halogen Headlamp Cones
       const sweep = Math.sin(t * 1.25) * 0.16;
       ctx.save();
       ctx.globalCompositeOperation = 'screen';
@@ -282,13 +306,14 @@ export const BargeOceanCanvas: React.FC<BargeOceanCanvasProps> = ({ hullId, them
         ctx.restore();
       }
 
-      // Draw Actual Equipped 3D Blender Bathyscaphe Hull
+      // Draw Equipped 3D Blender Bathyscaphe Hull with Live Industrial Livery Finish!
       const hullImg = hullImgRef.current;
       if (hullImg && hullImg.complete && hullImg.naturalWidth > 0) {
         const sz = Math.min(118, h * 0.45);
         ctx.save();
         ctx.translate(subX, subY);
         ctx.rotate(subTilt);
+        ctx.filter = liveryCssFilter;
         ctx.shadowColor = 'rgba(0, 18, 30, 0.58)';
         ctx.shadowBlur = 16;
         ctx.shadowOffsetY = 8;
@@ -322,7 +347,7 @@ export const BargeOceanCanvas: React.FC<BargeOceanCanvasProps> = ({ hullId, them
       cancelAnimationFrame(raf);
       window.removeEventListener('resize', resize);
     };
-  }, [theme]);
+  }, [theme, liveryCssFilter]);
 
   return (
     <canvas
