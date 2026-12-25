@@ -5,6 +5,7 @@ import { CinematicIntro } from './components/CinematicIntro';
 import { DiveScreen } from './components/DiveScreen';
 import { DualSplashScreen } from './components/DualSplashScreen';
 import { DailyRewardsModal, OfflineRewardModal, OnboardingModal, RunSummaryModal } from './components/MetaModals';
+import { generateContracts } from './game/economy';
 import { computeOfflineReward, getTodayDateStr, loadSave, type OfflineWinchReward, writeSave } from './game/saveSystem';
 import type { DiveMode, OreId, RunSummary, SaveDataV1 } from './game/types';
 import { DAILY_REWARDS, HULL_MAP, WINCH_CHECKPOINTS } from './game/worldData';
@@ -132,7 +133,13 @@ export const App: React.FC = () => {
 
   const handleFinishRun = (
     summary: RunSummary,
-    delta: { minesCleared: number; turretsDisabled: number; beaconsDocked: number; installedModules: string[] }
+    delta: {
+      minesCleared: number;
+      turretsDisabled: number;
+      beaconsDocked: number;
+      cratesBroken: number;
+      installedModules: string[];
+    }
   ) => {
     let nextTotalDives = save.stats.totalDives + 1;
     updateSave((prev) => {
@@ -147,12 +154,25 @@ export const App: React.FC = () => {
           ? Math.min(15, prev.stats.ascensionUnlocked + 1)
           : prev.stats.ascensionUnlocked;
 
+      const updatedContracts = (prev.contracts ?? []).map((c) => {
+        if (c.claimed) return c;
+        let nextProg = c.progress;
+        if (c.kind === 'mine_ores') nextProg += summary.oresMined;
+        else if (c.kind === 'reach_depth') nextProg = Math.max(c.progress, Math.round(summary.maxDepthM));
+        else if (c.kind === 'clear_hazards') nextProg += delta.minesCleared + delta.turretsDisabled;
+        else if (c.kind === 'break_crates') nextProg += delta.cratesBroken;
+        else if (c.kind === 'dock_beacons') nextProg += delta.beaconsDocked;
+        else if (c.kind === 'defeat_boss') nextProg += summary.bossesDestroyed;
+        return { ...c, progress: Math.min(c.target, nextProg) };
+      });
+
       return {
         ...prev,
         credits: prev.credits + summary.creditsBanked,
         scrapAlloy: prev.scrapAlloy + summary.scrapGained,
         winchCheckpointDepthM: newCheckpoint,
         dailySeedPlayedDate: summary.mode === 'daily' ? today : prev.dailySeedPlayedDate,
+        contracts: updatedContracts,
         stats: {
           ...prev.stats,
           totalDives: nextTotalDives,
@@ -180,6 +200,27 @@ export const App: React.FC = () => {
     setScreen('barge');
     void f7Bridge.setBannerVisible(true);
     void f7Bridge.showInterstitialIfReady(nextTotalDives);
+  };
+
+  const handleClaimContract = (contractId: string) => {
+    updateSave((prev) => {
+      const target = (prev.contracts ?? []).find((c) => c.id === contractId);
+      if (!target || target.claimed || target.progress < target.target) return prev;
+      const marked = prev.contracts.map((c) => (c.id === contractId ? { ...c, claimed: true } : c));
+      const nextCompleted = (prev.contractsCompletedCount ?? 0) + 1;
+      const allClaimed = marked.every((c) => c.claimed);
+      return {
+        ...prev,
+        credits: prev.credits + target.rewardCredits,
+        scrapAlloy: prev.scrapAlloy + target.rewardScrap,
+        contractsCompletedCount: nextCompleted,
+        contracts: allClaimed ? generateContracts(nextCompleted, prev.stats.maxDepthM) : marked,
+        stats: {
+          ...prev.stats,
+          totalCreditsEarned: prev.stats.totalCreditsEarned + target.rewardCredits,
+        },
+      };
+    });
   };
 
   const handleClaimOffline = (mult: 1 | 2) => {
@@ -230,6 +271,7 @@ export const App: React.FC = () => {
           bannerVisible={bannerVisible}
           onLaunchDive={handleLaunchDive}
           onUpdateSave={updateSave}
+          onClaimContract={handleClaimContract}
           onOpenDaily={() => setShowDaily(true)}
           onOpenOffline={() => setShowOfflineModal(true)}
           onReplayOnboarding={() => setShowOnboarding(true)}

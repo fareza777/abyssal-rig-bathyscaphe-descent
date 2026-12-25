@@ -1,3 +1,4 @@
+import { generateContracts } from './economy';
 import type { SaveDataV1 } from './types';
 
 const SAVE_KEY = 'abyssal_rig_save_v1';
@@ -31,6 +32,9 @@ export function createDefaultSave(): SaveDataV1 {
     onboardingComplete: false,
     introSeen: false,
     removeAdsOwned: false,
+    contracts: generateContracts(0, 0),
+    contractsCompletedCount: 0,
+    hullMastery: {},
     settings: {
       theme: 'light', // F7 Developer Standard: Light Mode Default!
       sfxEnabled: true,
@@ -78,6 +82,9 @@ function mergeWithDefaults(raw: Partial<SaveDataV1> | null | undefined): SaveDat
     discoveredOres: Array.isArray(raw.discoveredOres) ? raw.discoveredOres : def.discoveredOres,
     defeatedBosses: Array.isArray(raw.defeatedBosses) ? raw.defeatedBosses : def.defeatedBosses,
     claimedAchievements: Array.isArray(raw.claimedAchievements) ? raw.claimedAchievements : def.claimedAchievements,
+    contracts: Array.isArray(raw.contracts) && raw.contracts.length > 0 ? raw.contracts : def.contracts,
+    contractsCompletedCount: Number.isFinite(raw.contractsCompletedCount) ? raw.contractsCompletedCount! : 0,
+    hullMastery: raw.hullMastery && typeof raw.hullMastery === 'object' ? raw.hullMastery : {},
     settings: { ...def.settings, ...(raw.settings ?? {}) },
     stats: { ...def.stats, ...(raw.stats ?? {}) },
     permanentUpgrades: { ...def.permanentUpgrades, ...(raw.permanentUpgrades ?? {}) },

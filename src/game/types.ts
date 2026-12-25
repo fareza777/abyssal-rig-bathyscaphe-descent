@@ -164,6 +164,17 @@ export interface PlayerStats {
   endlessBestDepthM: number;
 }
 
+export interface DiveContract {
+  id: string;
+  kind: 'mine_ores' | 'reach_depth' | 'clear_hazards' | 'break_crates' | 'dock_beacons' | 'defeat_boss';
+  title: string;
+  target: number;
+  progress: number;
+  rewardCredits: number;
+  rewardScrap: number;
+  claimed: boolean;
+}
+
 export interface SaveDataV1 {
   version: 1;
   credits: number;
@@ -183,6 +194,9 @@ export interface SaveDataV1 {
   onboardingComplete: boolean;
   introSeen?: boolean;
   removeAdsOwned: boolean;
+  contracts: DiveContract[];
+  contractsCompletedCount: number;
+  hullMastery: Partial<Record<HullId, number>>; // 0..5 mastery stars per hull
   settings: GameSettings;
   stats: PlayerStats;
   permanentUpgrades: {
@@ -225,12 +239,13 @@ export interface HudTelemetry {
   activeSynergies: Array<{ tag: SynergyTag; count: number; tier: number }>;
   installedModules: string[];
   cargoChunks: CargoChunkItem[];
-  bossActive: null | { name: string; code: string; hp: number; maxHp: number };
+  bossActive: null | { name: string; code: string; hp: number; maxHp: number; phase: 1 | 2; vulnerable: boolean };
   nearBeacon: boolean;
   nearSurface: boolean;
-  beaconArrowDir: number | null; // -1 up, +1 down when beacon within 420px
+  beaconArrowDir: number | null;
   stratumBanner: { index: number; name: string; depthLabel: string } | null;
   miningCombo: number;
+  shieldActive: boolean;
   inThermalPlume: boolean;
   warningText: string | null;
   emergencySealUsed: boolean;

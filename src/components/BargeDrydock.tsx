@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { foleyAudio } from '../audio/foleyAudio';
 import { CATEGORY_LABELS, MODULE_CATALOG } from '../game/catalog';
+import { computeResearchRank, getUpgradeCost, REFINERY_RATES } from '../game/economy';
 import type { OfflineWinchReward } from '../game/saveSystem';
 import { SYNERGY_LIST, SYNERGY_MAP } from '../game/synergies';
 import type { DiveMode, HullId, ModuleCategory, ModuleDef, SaveDataV1 } from '../game/types';
@@ -25,6 +26,7 @@ interface BargeDrydockProps {
   bannerVisible: boolean;
   onLaunchDive: (mode: DiveMode, startDepthM: number) => void;
   onUpdateSave: (updater: (prev: SaveDataV1) => SaveDataV1) => void;
+  onClaimContract: (contractId: string) => void;
   onOpenDaily: () => void;
   onOpenOffline: () => void;
   onReplayOnboarding: () => void;
@@ -78,6 +80,7 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
   bannerVisible,
   onLaunchDive,
   onUpdateSave,
+  onClaimContract,
   onOpenDaily,
   onOpenOffline,
   onReplayOnboarding,
@@ -86,6 +89,7 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
   const [tab, setTab] = useState<BargeTab>('bridge');
   const [diveMode, setDiveMode] = useState<DiveMode>('expedition');
   const [launchDepthM, setLaunchDepthM] = useState<number>(0);
+  const [showContracts, setShowContracts] = useState(false);
 
   // Drydock 5-Hull Carousel index
   const [hullCarouselIdx, setHullCarouselIdx] = useState<number>(() =>
@@ -107,9 +111,18 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
   const selectedHull = HULL_MAP[save.selectedHull] ?? HULLS[0];
   const carouselHull = HULLS[hullCarouselIdx] ?? HULLS[0];
   const up = save.permanentUpgrades;
-  const effectiveCrushM = selectedHull.basePressureDepth + up.hullReinforcement * 140;
-  const effectiveO2 = selectedHull.baseOxygen + up.oxygenTanks * 24;
-  const effectiveCargo = selectedHull.baseCargoKg + up.cargoCompressors * 16;
+  const selectedMastery = save.hullMastery?.[selectedHull.id] ?? 0;
+  const selectedMasteryMult = 1 + selectedMastery * 0.08;
+  const effectiveCrushM = Math.round((selectedHull.basePressureDepth + up.hullReinforcement * 150) * selectedMasteryMult);
+  const effectiveO2 = Math.round((selectedHull.baseOxygen + up.oxygenTanks * 26) * selectedMasteryMult);
+  const effectiveCargo = Math.round((selectedHull.baseCargoKg + up.cargoCompressors * 18) * selectedMasteryMult);
+
+  const researchRank = useMemo(() => computeResearchRank(save), [save]);
+  const activeContracts = save.contracts ?? [];
+  const claimableContractCount = useMemo(
+    () => activeContracts.filter((c) => !c.claimed && c.progress >= c.target).length,
+    [activeContracts]
+  );
 
   // Next Clear Expedition Milestone (drives instant player goal!)
   const nextMilestone = useMemo(() => {
@@ -149,8 +162,7 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
   const buyUpgrade = (key: keyof SaveDataV1['permanentUpgrades'], baseCost: number, scrapBase: number) => {
     const lvl = save.permanentUpgrades[key];
     if (lvl >= 10) return;
-    const cost = Math.round(baseCost * Math.pow(1.38, lvl));
-    const scrapNeed = scrapBase + lvl * 2;
+    const { credits: cost, scrap: scrapNeed } = getUpgradeCost(baseCost, scrapBase, lvl);
     if (save.credits < cost || save.scrapAlloy < scrapNeed) return;
     foleyAudio.playDockLatch();
     f7Bridge.impact('medium');
@@ -159,6 +171,52 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
       credits: prev.credits - cost,
       scrapAlloy: prev.scrapAlloy - scrapNeed,
       permanentUpgrades: { ...prev.permanentUpgrades, [key]: prev.permanentUpgrades[key] + 1 },
+    }));
+  };
+
+  const forgeHullMastery = (hullId: HullId) => {
+    const curStars = save.hullMastery?.[hullId] ?? 0;
+    if (curStars >= 5 || !save.unlockedHulls.includes(hullId)) return;
+    const scrapCost = 6 + curStars * 6;
+    if (save.scrapAlloy < scrapCost) return;
+    foleyAudio.playDockLatch();
+    f7Bridge.impact('heavy');
+    onUpdateSave((prev) => ({
+      ...prev,
+      scrapAlloy: prev.scrapAlloy - scrapCost,
+      hullMastery: {
+        ...(prev.hullMastery ?? {
+          hull_scout: 0,
+          hull_borer: 0,
+          hull_titan: 0,
+          hull_surveyor: 0,
+          hull_harvester: 0,
+        }),
+        [hullId]: curStars + 1,
+      },
+    }));
+  };
+
+  const tradeAlloyForCredits = () => {
+    if (save.scrapAlloy < REFINERY_RATES.alloyToCreditsIn) return;
+    foleyAudio.playCrystalCollect(2);
+    f7Bridge.impact('light');
+    onUpdateSave((prev) => ({
+      ...prev,
+      scrapAlloy: prev.scrapAlloy - REFINERY_RATES.alloyToCreditsIn,
+      credits: prev.credits + REFINERY_RATES.alloyToCreditsOut,
+      stats: { ...prev.stats, totalCreditsEarned: prev.stats.totalCreditsEarned + REFINERY_RATES.alloyToCreditsOut },
+    }));
+  };
+
+  const tradeCreditsForAlloy = () => {
+    if (save.credits < REFINERY_RATES.creditsToAlloyIn) return;
+    foleyAudio.playDockLatch();
+    f7Bridge.impact('light');
+    onUpdateSave((prev) => ({
+      ...prev,
+      credits: prev.credits - REFINERY_RATES.creditsToAlloyIn,
+      scrapAlloy: prev.scrapAlloy + REFINERY_RATES.creditsToAlloyOut,
     }));
   };
 
@@ -307,7 +365,7 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
                 <button
                   type="button"
                   className="brass-btn brass-btn-secondary"
-                  style={{ padding: '6px 10px', fontSize: 11.5, position: 'relative' }}
+                  style={{ padding: '6px 10px', fontSize: 11.5 }}
                   onClick={() => {
                     foleyAudio.playSwitchClick();
                     onOpenDaily();
@@ -318,14 +376,12 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
                   {canClaimDaily && (
                     <span
                       style={{
-                        width: 10,
-                        height: 10,
+                        width: 9,
+                        height: 9,
                         borderRadius: '50%',
                         background: '#E84420',
                         border: '1.5px solid #FFFFFF',
-                        position: 'absolute',
-                        top: -4,
-                        right: -4,
+                        flexShrink: 0,
                       }}
                     />
                   )}
@@ -346,18 +402,53 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
                 )}
               </div>
 
-              <button
-                type="button"
-                className="brass-btn brass-btn-secondary"
-                style={{ padding: '6px 10px', fontSize: 11.5, pointerEvents: 'auto' }}
-                onClick={() => {
-                  foleyAudio.playSwitchClick();
-                  onReplayCinematic();
-                }}
-              >
-                <GuiIcon name="gui_play" size={17} />
-                <span>INTRO</span>
-              </button>
+              <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6, pointerEvents: 'auto' }}>
+                <button
+                  type="button"
+                  className={`brass-btn ${claimableContractCount > 0 ? '' : 'brass-btn-secondary'}`}
+                  style={{ padding: '6px 10px', fontSize: 11.5 }}
+                  onClick={() => {
+                    foleyAudio.playSwitchClick();
+                    setShowContracts(true);
+                  }}
+                >
+                  <GuiIcon name="gui_trophy" size={17} />
+                  <span>ORDERS</span>
+                  {claimableContractCount > 0 && (
+                    <span
+                      style={{
+                        minWidth: 16,
+                        height: 16,
+                        borderRadius: 8,
+                        background: '#E84420',
+                        color: '#FFFFFF',
+                        fontSize: 10,
+                        fontWeight: 900,
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        padding: '0 4px',
+                        border: '1.5px solid #FFFFFF',
+                        flexShrink: 0,
+                      }}
+                    >
+                      {claimableContractCount}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="brass-btn brass-btn-secondary"
+                  style={{ padding: '6px 10px', fontSize: 11.5 }}
+                  onClick={() => {
+                    foleyAudio.playSwitchClick();
+                    onReplayCinematic();
+                  }}
+                >
+                  <GuiIcon name="gui_play" size={17} />
+                  <span>INTRO</span>
+                </button>
+              </div>
             </div>
 
             {/* 3 Machined Brass Readiness Analog Dials Anchored Along Lower Ocean Rim */}
@@ -543,9 +634,33 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
       {/* TABS 2–4: SCROLLABLE CLEAN CONSOLES */}
       {tab !== 'bridge' && (
         <main className="clean-scroll" style={{ flex: 1, padding: '10px 10px 14px', display: 'flex', flexDirection: 'column', gap: 10 }}>
-          {/* TAB 2: DRYDOCK — HORIZONTAL 5-HULL SHOWCASE CAROUSEL + 2-COLUMN UPGRADE GRID */}
+          {/* TAB 2: DRYDOCK — RESEARCH RANK, 5-HULL MASTERY CAROUSEL, BALANCED UPGRADES & ALLOY REFINERY */}
           {tab === 'drydock' && (
             <>
+              {/* Permanent Research Rank Bonus Banner (links Tech Log -> Power!) */}
+              <section className="marine-plate-compact" style={{ padding: '9px 11px' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                  <span className="brass-strip">RESEARCH RANK {researchRank.rank}</span>
+                  <span style={{ fontSize: 12, fontWeight: 900, fontFamily: 'var(--font-mono)', color: 'var(--text-teal)' }}>
+                    +{researchRank.oreBonusPct}% CR · +{researchRank.drillBonusPct}% DRILL
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6 }}>
+                  <div style={{ flex: 1, height: 6, borderRadius: 4, background: 'var(--bg-inset)', overflow: 'hidden' }}>
+                    <div
+                      style={{
+                        width: `${Math.min(100, Math.round(((researchRank.points % 5) / 5) * 100))}%`,
+                        height: '100%',
+                        background: 'linear-gradient(90deg, #12B8C9 0%, #F5BB0A 100%)',
+                      }}
+                    />
+                  </div>
+                  <span style={{ fontSize: 11, fontWeight: 800, fontFamily: 'var(--font-mono)', color: 'var(--ink-secondary)' }}>
+                    {researchRank.points}/{researchRank.nextRankPoints} PTS
+                  </span>
+                </div>
+              </section>
+
               <section className="marine-plate-compact" style={{ padding: 11 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
                   <span className="brass-strip">
@@ -557,123 +672,152 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
                 </div>
 
                 {/* Carousel Hero Selector */}
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <button
-                    type="button"
-                    className="brass-btn brass-btn-secondary"
-                    style={{ padding: '14px 10px', fontSize: 16 }}
-                    onClick={() => {
-                      foleyAudio.playRatchetTick();
-                      setHullCarouselIdx((hullCarouselIdx + HULLS.length - 1) % HULLS.length);
-                    }}
-                  >
-                    ‹
-                  </button>
+                {(() => {
+                  const stars = save.hullMastery?.[carouselHull.id] ?? 0;
+                  const mult = 1 + stars * 0.08;
+                  const unlocked = save.unlockedHulls.includes(carouselHull.id);
+                  const active = save.selectedHull === carouselHull.id;
+                  const forgeCost = 6 + stars * 6;
+                  return (
+                    <>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                        <button
+                          type="button"
+                          className="brass-btn brass-btn-secondary"
+                          style={{ padding: '14px 10px', fontSize: 16 }}
+                          onClick={() => {
+                            foleyAudio.playRatchetTick();
+                            setHullCarouselIdx((hullCarouselIdx + HULLS.length - 1) % HULLS.length);
+                          }}
+                        >
+                          ‹
+                        </button>
 
-                  <div style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 10 }}>
-                    <div
-                      style={{
-                        width: 96,
-                        height: 96,
-                        borderRadius: 12,
-                        border: '2px solid var(--brass-main)',
-                        background: 'radial-gradient(circle, rgba(22,124,148,0.45) 0%, rgba(7,26,38,0.92) 100%)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'center',
-                        flexShrink: 0,
-                      }}
-                    >
-                      <img
-                        src={`./assets/baked/hulls/${carouselHull.spriteKey}_albedo.png`}
-                        alt={carouselHull.name}
-                        className="sub-bob"
-                        style={{ width: 82, height: 82, objectFit: 'contain' }}
-                      />
-                    </div>
+                        <div style={{ flex: 1, display: 'flex', alignItems: 'center', gap: 10 }}>
+                          <div
+                            style={{
+                              width: 94,
+                              height: 94,
+                              borderRadius: 12,
+                              border: '2px solid var(--brass-main)',
+                              background: 'radial-gradient(circle, rgba(22,124,148,0.45) 0%, rgba(7,26,38,0.92) 100%)',
+                              display: 'flex',
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                              flexShrink: 0,
+                            }}
+                          >
+                            <img
+                              src={`./assets/baked/hulls/${carouselHull.spriteKey}_albedo.png`}
+                              alt={carouselHull.name}
+                              className="sub-bob"
+                              style={{ width: 80, height: 80, objectFit: 'contain' }}
+                            />
+                          </div>
 
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontSize: 15.5, fontWeight: 900, color: 'var(--ink-primary)' }}>
-                        {carouselHull.code} {carouselHull.name}
-                      </div>
-                      <div style={{ fontSize: 12, color: 'var(--ink-secondary)', marginTop: 2, lineHeight: 1.3 }}>
-                        {carouselHull.tagline}
-                      </div>
-
-                      {/* 4 Visual Spec Progress Bars */}
-                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 5, marginTop: 7 }}>
-                        {[
-                          ['HP', carouselHull.baseHull, 280, '#23C97F'],
-                          ['CRUSH', carouselHull.basePressureDepth, 3200, '#19C5D6'],
-                          ['CARGO', carouselHull.baseCargoKg, 140, '#F5BB0A'],
-                          ['DRILL', Math.round(carouselHull.baseDrillPower * 100), 165, '#FF8C24'],
-                        ].map(([lbl, val, max, col]) => (
-                          <div key={String(lbl)}>
-                            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, fontWeight: 800, fontFamily: 'var(--font-mono)' }}>
-                              <span style={{ color: 'var(--ink-secondary)' }}>{lbl}</span>
-                              <span style={{ color: 'var(--ink-primary)' }}>{val}</span>
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div style={{ fontSize: 15, fontWeight: 900, color: 'var(--ink-primary)' }}>
+                              {carouselHull.code} {carouselHull.name}
                             </div>
-                            <div style={{ height: 5, borderRadius: 3, background: 'var(--bg-inset)', overflow: 'hidden' }}>
-                              <div style={{ width: `${Math.min(100, Math.round((Number(val) / Number(max)) * 100))}%`, height: '100%', background: String(col) }} />
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 3, marginTop: 2 }}>
+                              {Array.from({ length: 5 }).map((_, idx) => (
+                                <span
+                                  key={idx}
+                                  className="mastery-star"
+                                  style={{ color: idx < stars ? '#F5BB0A' : 'var(--bg-inset)' }}
+                                >
+                                  ★
+                                </span>
+                              ))}
+                              <span style={{ fontSize: 11, fontWeight: 800, color: 'var(--text-gold)', fontFamily: 'var(--font-mono)', marginLeft: 4 }}>
+                                {stars > 0 ? `+${stars * 8}% ALL` : 'BASE TIER'}
+                              </span>
+                            </div>
+
+                            {/* 4 Visual Spec Progress Bars (dynamically boosted by Mastery Stars!) */}
+                            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 5, marginTop: 6 }}>
+                              {[
+                                ['HP', Math.round(carouselHull.baseHull * mult), 340, '#23C97F'],
+                                ['CRUSH', Math.round(carouselHull.basePressureDepth * mult), 3800, '#19C5D6'],
+                                ['CARGO', Math.round(carouselHull.baseCargoKg * mult), 180, '#F5BB0A'],
+                                ['DRILL', Math.round(carouselHull.baseDrillPower * mult * 100), 210, '#FF8C24'],
+                              ].map(([lbl, val, max, col]) => (
+                                <div key={String(lbl)}>
+                                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 10.5, fontWeight: 800, fontFamily: 'var(--font-mono)' }}>
+                                    <span style={{ color: 'var(--ink-secondary)' }}>{lbl}</span>
+                                    <span style={{ color: 'var(--ink-primary)' }}>{val}</span>
+                                  </div>
+                                  <div style={{ height: 5, borderRadius: 3, background: 'var(--bg-inset)', overflow: 'hidden' }}>
+                                    <div style={{ width: `${Math.min(100, Math.round((Number(val) / Number(max)) * 100))}%`, height: '100%', background: String(col), transition: 'width 260ms ease' }} />
+                                  </div>
+                                </div>
+                              ))}
                             </div>
                           </div>
-                        ))}
+                        </div>
+
+                        <button
+                          type="button"
+                          className="brass-btn brass-btn-secondary"
+                          style={{ padding: '14px 10px', fontSize: 16 }}
+                          onClick={() => {
+                            foleyAudio.playRatchetTick();
+                            setHullCarouselIdx((hullCarouselIdx + 1) % HULLS.length);
+                          }}
+                        >
+                          ›
+                        </button>
                       </div>
-                    </div>
-                  </div>
 
-                  <button
-                    type="button"
-                    className="brass-btn brass-btn-secondary"
-                    style={{ padding: '14px 10px', fontSize: 16 }}
-                    onClick={() => {
-                      foleyAudio.playRatchetTick();
-                      setHullCarouselIdx((hullCarouselIdx + 1) % HULLS.length);
-                    }}
-                  >
-                    ›
-                  </button>
-                </div>
-
-                {/* Hull Action CTA + Indicator Dots */}
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, marginTop: 10 }}>
-                  <div style={{ display: 'flex', gap: 5 }}>
-                    {HULLS.map((h, i) => (
-                      <button
-                        key={h.id}
-                        type="button"
-                        onClick={() => setHullCarouselIdx(i)}
-                        style={{
-                          width: i === hullCarouselIdx ? 22 : 9,
-                          height: 9,
-                          borderRadius: 5,
-                          border: 'none',
-                          background: i === hullCarouselIdx ? 'var(--safety-yellow)' : 'var(--bg-inset)',
-                          cursor: 'pointer',
-                          padding: 0,
-                        }}
-                      />
-                    ))}
-                  </div>
-                  {(() => {
-                    const unlocked = save.unlockedHulls.includes(carouselHull.id);
-                    const active = save.selectedHull === carouselHull.id;
-                    return (
-                      <button
-                        type="button"
-                        className={`brass-btn ${active ? 'brass-btn-teal' : unlocked ? 'brass-btn-secondary' : ''}`}
-                        style={{ padding: '8px 14px', fontSize: 12.5 }}
-                        disabled={!unlocked && save.credits < carouselHull.unlockCost}
-                        onClick={() => selectOrUnlockHull(carouselHull.id, carouselHull.unlockCost)}
-                      >
-                        {active ? 'EQUIPPED ✓' : unlocked ? 'EQUIP HULL' : `UNLOCK (${carouselHull.unlockCost} CR)`}
-                      </button>
-                    );
-                  })()}
-                </div>
+                      {/* Hull Equip + Mastery Forge Row */}
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginTop: 10, flexWrap: 'wrap' }}>
+                        <div style={{ display: 'flex', gap: 5 }}>
+                          {HULLS.map((h, i) => (
+                            <button
+                              key={h.id}
+                              type="button"
+                              onClick={() => setHullCarouselIdx(i)}
+                              style={{
+                                width: i === hullCarouselIdx ? 20 : 8,
+                                height: 8,
+                                borderRadius: 4,
+                                border: 'none',
+                                background: i === hullCarouselIdx ? 'var(--safety-yellow)' : 'var(--bg-inset)',
+                                cursor: 'pointer',
+                                padding: 0,
+                              }}
+                            />
+                          ))}
+                        </div>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          {unlocked && stars < 5 && (
+                            <button
+                              type="button"
+                              className="brass-btn brass-btn-secondary"
+                              style={{ padding: '7px 10px', fontSize: 11.5 }}
+                              disabled={save.scrapAlloy < forgeCost}
+                              onClick={() => forgeHullMastery(carouselHull.id)}
+                            >
+                              FORGE ★{stars + 1} ({forgeCost} AL)
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className={`brass-btn ${active ? 'brass-btn-teal' : unlocked ? 'brass-btn-secondary' : ''}`}
+                            style={{ padding: '7px 13px', fontSize: 12 }}
+                            disabled={!unlocked && save.credits < carouselHull.unlockCost}
+                            onClick={() => selectOrUnlockHull(carouselHull.id, carouselHull.unlockCost)}
+                          >
+                            {active ? 'EQUIPPED ✓' : unlocked ? 'EQUIP' : `UNLOCK (${carouselHull.unlockCost} CR)`}
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  );
+                })()}
               </section>
 
-              {/* 2-COLUMN COMPACT PERMANENT UPGRADE GRID */}
+              {/* 2-COLUMN BALANCED PERMANENT UPGRADE GRID */}
               <section className="marine-plate-compact" style={{ padding: 11 }}>
                 <div className="brass-strip" style={{ marginBottom: 9 }}>
                   PERMANENT BARGE UPGRADES
@@ -681,18 +825,16 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
                   {UPGRADE_META.map((u) => {
                     const lvl = save.permanentUpgrades[u.key];
-                    const cost = Math.round(u.baseCost * Math.pow(1.38, lvl));
-                    const scrapNeed = u.scrapCost + lvl * 2;
+                    const { credits: cost, scrap: scrapNeed } = getUpgradeCost(u.baseCost, u.scrapCost, lvl);
                     const maxed = lvl >= 10;
                     const canAfford = !maxed && save.credits >= cost && save.scrapAlloy >= scrapNeed;
                     return (
                       <div
                         key={u.key}
+                        className="recessed-readout"
                         style={{
                           padding: 9,
                           borderRadius: 10,
-                          background: 'var(--bg-plate-alt)',
-                          border: '1.5px solid var(--brass-main)',
                           display: 'flex',
                           flexDirection: 'column',
                           justifyContent: 'space-between',
@@ -723,6 +865,40 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
                       </div>
                     );
                   })}
+                </div>
+              </section>
+
+              {/* ALLOY REFINERY EXCHANGE — PREVENTS CURRENCY DEADLOCK FOREVER */}
+              <section className="marine-plate-compact" style={{ padding: 11 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                  <span className="brass-strip">ALLOY REFINERY EXCHANGE</span>
+                  <span style={{ fontSize: 11.5, fontWeight: 800, color: 'var(--ink-secondary)' }}>ZERO LOCKOUT</span>
+                </div>
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="brass-btn brass-btn-secondary"
+                    style={{ padding: '9px 8px', fontSize: 12 }}
+                    disabled={save.scrapAlloy < REFINERY_RATES.alloyToCreditsIn}
+                    onClick={tradeAlloyForCredits}
+                  >
+                    <GuiIcon name="gui_credits" size={18} />
+                    <span>
+                      {REFINERY_RATES.alloyToCreditsIn} AL → +{REFINERY_RATES.alloyToCreditsOut} CR
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="brass-btn brass-btn-teal"
+                    style={{ padding: '9px 8px', fontSize: 12 }}
+                    disabled={save.credits < REFINERY_RATES.creditsToAlloyIn}
+                    onClick={tradeCreditsForAlloy}
+                  >
+                    <GuiIcon name="gui_alloy" size={18} />
+                    <span>
+                      {REFINERY_RATES.creditsToAlloyIn} CR → +{REFINERY_RATES.creditsToAlloyOut} AL
+                    </span>
+                  </button>
                 </div>
               </section>
             </>
@@ -1193,6 +1369,77 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
           >
             UPGRADE
           </button>
+        </div>
+      )}
+
+      {/* ACTIVE ROTATING DIVE CONTRACTS / WORK ORDERS MODAL */}
+      {showContracts && (
+        <div className="modal-backdrop" onClick={() => setShowContracts(false)}>
+          <div className="marine-plate modal-scroll" style={{ padding: 16 }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+              <span className="brass-strip">DIVE WORK ORDERS · COMPLETED {save.contractsCompletedCount ?? 0}</span>
+              <button
+                type="button"
+                className="brass-btn brass-btn-secondary"
+                style={{ padding: '5px 12px', fontSize: 12 }}
+                onClick={() => setShowContracts(false)}
+              >
+                CLOSE
+              </button>
+            </div>
+            <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginBottom: 10 }}>
+              Complete marine contracts during dives for steady Credits &amp; Scrap Alloy. Finishing all 3 issues a fresh scaled batch automatically!
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {activeContracts.map((c) => {
+                const done = c.progress >= c.target;
+                const pct = Math.min(100, Math.round((c.progress / Math.max(1, c.target)) * 100));
+                return (
+                  <div
+                    key={c.id}
+                    className="recessed-readout"
+                    style={{
+                      padding: 10,
+                      borderRadius: 10,
+                      borderColor: c.claimed ? 'var(--emerald-ok)' : done ? 'var(--safety-yellow)' : 'var(--brass-main)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                      <strong style={{ fontSize: 13.5, color: 'var(--ink-primary)' }}>{c.title}</strong>
+                      {c.claimed ? (
+                        <span style={{ fontSize: 11.5, fontWeight: 900, color: 'var(--text-green)' }}>DONE ✓</span>
+                      ) : done ? (
+                        <button
+                          type="button"
+                          className="brass-btn"
+                          style={{ padding: '5px 10px', fontSize: 11.5 }}
+                          onClick={() => {
+                            foleyAudio.playCrystalCollect(3);
+                            f7Bridge.impact('medium');
+                            onClaimContract(c.id);
+                          }}
+                        >
+                          CLAIM +{c.rewardCredits}
+                        </button>
+                      ) : (
+                        <span style={{ fontSize: 11.5, fontFamily: 'var(--font-mono)', fontWeight: 900, color: 'var(--text-teal)' }}>
+                          {c.progress}/{c.target}
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: 5, gap: 8 }}>
+                      <div style={{ flex: 1, height: 6, borderRadius: 4, background: 'var(--bg-inset)', overflow: 'hidden' }}>
+                        <div style={{ width: `${pct}%`, height: '100%', background: done ? '#23C97F' : 'var(--turquoise)' }} />
+                      </div>
+                      <span style={{ fontSize: 11, fontFamily: 'var(--font-mono)', fontWeight: 800, color: 'var(--text-gold)' }}>
+                        +{c.rewardCredits} CR · +{c.rewardScrap} AL
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
         </div>
       )}
 

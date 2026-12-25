@@ -21,7 +21,13 @@ interface DiveScreenProps {
   onModuleInstalled: (moduleId: string) => void;
   onFinishRun: (
     summary: RunSummary,
-    statsDelta: { minesCleared: number; turretsDisabled: number; beaconsDocked: number; installedModules: string[] }
+    statsDelta: {
+      minesCleared: number;
+      turretsDisabled: number;
+      beaconsDocked: number;
+      cratesBroken: number;
+      installedModules: string[];
+    }
   ) => void;
 }
 
@@ -54,6 +60,7 @@ const INITIAL_HUD: HudTelemetry = {
   stratumBanner: null,
   miningCombo: 0,
   inThermalPlume: false,
+  shieldActive: false,
   warningText: null,
   emergencySealUsed: false,
   fps: 60,
@@ -206,6 +213,7 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
     foleyAudio.playSwitchClick();
     const next = !paused;
     setPaused(next);
+    if (next) engineRef.current?.setHoldingFire(false);
     engineRef.current?.setPaused(next);
   };
 
@@ -306,7 +314,24 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
           <span className="brass-strip" style={{ fontSize: 11 }}>
             S{hud.stratumIndex} · {hud.stratumName}
           </span>
-          <div style={{ display: 'flex', gap: 5 }}>
+          <div style={{ display: 'flex', gap: 5, alignItems: 'center' }}>
+            {hud.shieldActive && (
+              <span
+                style={{
+                  background: 'rgba(6, 44, 58, 0.94)',
+                  border: '1.5px solid #4CF8FF',
+                  borderRadius: 6,
+                  padding: '2px 7px',
+                  fontSize: 11,
+                  fontWeight: 900,
+                  color: '#80FCFF',
+                  fontFamily: 'var(--font-mono)',
+                  boxShadow: '0 0 10px rgba(76, 248, 255, 0.55)',
+                }}
+              >
+                SHIELD
+              </span>
+            )}
             {hud.miningCombo >= 2 && (
               <span
                 style={{
@@ -362,18 +387,33 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
 
         {hud.bossActive && (
           <div
-            className="card-rise"
+            className={`card-rise ${hud.bossActive.vulnerable ? 'boss-vulnerable-bar' : ''}`}
             style={{
-              background: 'rgba(8, 20, 30, 0.94)',
-              border: '2px solid #F09428',
+              background: 'rgba(8, 20, 30, 0.95)',
+              border: `2px solid ${hud.bossActive.vulnerable ? '#4CF8FF' : hud.bossActive.phase === 2 ? '#FF5232' : '#F09428'}`,
               borderRadius: 9,
               padding: '7px 11px',
             }}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12.5, fontWeight: 900, color: '#FFD980' }}>
-              <span>{hud.bossActive.name}</span>
-              <span style={{ fontFamily: 'var(--font-mono)' }}>
-                {hud.bossActive.hp} / {hud.bossActive.maxHp}
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, fontSize: 12.5, fontWeight: 900, color: '#FFD980' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{hud.bossActive.name}</span>
+                <span
+                  style={{
+                    fontSize: 10,
+                    padding: '1px 5px',
+                    borderRadius: 4,
+                    background: hud.bossActive.phase === 2 ? '#D9381E' : '#8C5E14',
+                    color: '#FFFFFF',
+                    fontFamily: 'var(--font-mono)',
+                    flexShrink: 0,
+                  }}
+                >
+                  P{hud.bossActive.phase}
+                </span>
+              </div>
+              <span style={{ fontFamily: 'var(--font-mono)', flexShrink: 0, color: hud.bossActive.vulnerable ? '#72FAFF' : '#FFD980' }}>
+                {hud.bossActive.vulnerable ? 'VULNERABLE 1.5x!' : `${hud.bossActive.hp} / ${hud.bossActive.maxHp}`}
               </span>
             </div>
             <div style={{ height: 9, background: '#1D2C36', borderRadius: 5, marginTop: 5, overflow: 'hidden' }}>
@@ -381,7 +421,11 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
                 style={{
                   width: `${Math.round((hud.bossActive.hp / Math.max(1, hud.bossActive.maxHp)) * 100)}%`,
                   height: '100%',
-                  background: 'linear-gradient(90deg, #E84A24 0%, #FFD042 100%)',
+                  background: hud.bossActive.vulnerable
+                    ? 'linear-gradient(90deg, #2CEAE0 0%, #8CFFFF 100%)'
+                    : hud.bossActive.phase === 2
+                    ? 'linear-gradient(90deg, #D41C1C 0%, #FF8424 100%)'
+                    : 'linear-gradient(90deg, #E84A24 0%, #FFD042 100%)',
                   transition: 'width 120ms ease',
                 }}
               />
@@ -424,7 +468,8 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
         style={{
           position: 'absolute',
           right: 8,
-          top: 'calc(126px + var(--safe-top))',
+          top: hud.bossActive ? 'calc(184px + var(--safe-top))' : 'calc(126px + var(--safe-top))',
+          transition: 'top 180ms ease',
           display: 'flex',
           flexDirection: 'column',
           alignItems: 'flex-end',
@@ -558,16 +603,18 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
           />
           <RotaryTriggerButton
             icon="gui_harpoon"
-            label="HARPOON"
+            label="FIRE"
             cooldownRatio={hud.weaponCooldownRatio}
             variant="gold"
-            onPress={() => engineRef.current?.triggerDrillHarpoon()}
+            onPress={() => engineRef.current?.setHoldingFire(true)}
+            onRelease={() => engineRef.current?.setHoldingFire(false)}
           />
           <RotaryTriggerButton
             icon="gui_ballast"
             label="PURGE"
             cooldownRatio={hud.ballastCooldownRatio}
             variant="amber"
+            activeGlow={hud.shieldActive}
             onPress={() => engineRef.current?.triggerBallastPurge()}
           />
         </div>

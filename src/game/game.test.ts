@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { hashSeedString, TrenchWorldGenerator, type WorldEntity } from '../engine/worldGen';
 import { MODULE_CATALOG } from './catalog';
+import { computeResearchRank, generateContracts, getUpgradeCost, REFINERY_RATES } from './economy';
 import { computeOfflineReward, createDefaultSave } from './saveSystem';
 import { computeActiveSynergies, SYNERGY_LIST } from './synergies';
 import { ACHIEVEMENTS, ATLAS_META, HULLS, ORES, STRATA } from './worldData';
@@ -90,10 +91,42 @@ describe('Abyssal Rig Catalog, Synergies & Compliance', () => {
     const def = createDefaultSave();
     expect(def.settings.theme).toBe('light');
     expect(def.unlockedHulls).toContain('hull_scout');
+    expect(def.contracts.length).toBe(3);
+    expect(def.hullMastery.hull_scout ?? 0).toBe(0);
     expect(computeOfflineReward(def, def.lastSavedTimestamp + 60_000)).toBeNull();
     const reward = computeOfflineReward(def, def.lastSavedTimestamp + 24 * 3600_000);
     expect(reward).not.toBeNull();
     expect(reward!.cappedHours).toBe(12);
     expect(reward!.credits).toBeGreaterThan(0);
+  });
+
+  it('maintains healthy rotating contracts, research rank bonuses, and upgrade cost curves', () => {
+    const c0 = generateContracts(0, 0);
+    const c6 = generateContracts(6, 650);
+    expect(c0.length).toBe(3);
+    expect(c6.length).toBe(3);
+    expect(c6[0].rewardCredits).toBeGreaterThan(c0[0].rewardCredits);
+    expect(c6.some((c) => c.kind === 'defeat_boss')).toBe(true);
+
+    const def = createDefaultSave();
+    const r0 = computeResearchRank(def);
+    expect(r0.rank).toBeGreaterThanOrEqual(1);
+    const progressed = {
+      ...def,
+      discoveredModules: MODULE_CATALOG.slice(0, 12).map((m) => m.id),
+      discoveredOres: ['quartz', 'pyrite'] as typeof def.discoveredOres,
+      defeatedBosses: ['boss_reef_excavator'],
+    };
+    const r1 = computeResearchRank(progressed);
+    expect(r1.rank).toBeGreaterThan(r0.rank);
+    expect(r1.oreBonusPct).toBeGreaterThan(r0.oreBonusPct);
+    expect(r1.drillBonusPct).toBeGreaterThan(r0.drillBonusPct);
+
+    const lvl0 = getUpgradeCost(80, 3, 0);
+    const lvl5 = getUpgradeCost(80, 3, 5);
+    expect(lvl5.credits).toBeGreaterThan(lvl0.credits * 3);
+    expect(lvl5.credits).toBeLessThan(lvl0.credits * 10);
+    expect(REFINERY_RATES.alloyToCreditsOut).toBeGreaterThan(0);
+    expect(REFINERY_RATES.creditsToAlloyOut).toBeGreaterThan(0);
   });
 });

@@ -363,7 +363,9 @@ interface RotaryTriggerButtonProps {
   label: string;
   cooldownRatio: number;
   variant: 'teal' | 'gold' | 'amber';
+  activeGlow?: boolean;
   onPress: () => void;
+  onRelease?: () => void;
 }
 
 export const RotaryTriggerButton: React.FC<RotaryTriggerButtonProps> = ({
@@ -371,7 +373,9 @@ export const RotaryTriggerButton: React.FC<RotaryTriggerButtonProps> = ({
   label,
   cooldownRatio,
   variant,
+  activeGlow = false,
   onPress,
+  onRelease,
 }) => {
   const ready = cooldownRatio <= 0.01;
   const circ = 2 * Math.PI * 32;
@@ -380,10 +384,28 @@ export const RotaryTriggerButton: React.FC<RotaryTriggerButtonProps> = ({
   return (
     <button
       type="button"
-      className={`tactile-trigger ${ready ? `ready-${variant}` : ''}`}
+      className={`tactile-trigger ${ready ? `ready-${variant}` : ''} ${activeGlow ? 'trigger-shield-glow' : ''}`}
       onPointerDown={(e) => {
         e.stopPropagation();
+        if (onRelease) {
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // ignore synthetic pointer events
+          }
+        }
         onPress();
+      }}
+      onPointerUp={(e) => {
+        e.stopPropagation();
+        onRelease?.();
+      }}
+      onPointerCancel={(e) => {
+        e.stopPropagation();
+        onRelease?.();
+      }}
+      onPointerLeave={() => {
+        if (!onRelease) return;
       }}
     >
       <svg
