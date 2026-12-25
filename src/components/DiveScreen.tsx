@@ -1,6 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { foleyAudio } from '../audio/foleyAudio';
-import { type BeaconChoiceState, DiveEngine, type RelayEventState } from '../engine/diveEngine';
+import {
+  type BeaconChoiceState,
+  type BranchForkState,
+  DiveEngine,
+  type FabBenchState,
+  type RelayEventState,
+} from '../engine/diveEngine';
 import { SYNERGY_MAP } from '../game/synergies';
 import type { DiveMode, HudTelemetry, OreId, RunSummary, SaveDataV1 } from '../game/types';
 import { f7Bridge } from '../native/f7Bridge';
@@ -17,10 +23,12 @@ interface DiveScreenProps {
   mode: DiveMode;
   startDepthM: number;
   customSeedCode?: string;
+  trialId?: string;
   pauseSignal?: number;
   onDiscoverOre: (oreId: OreId) => void;
   onBossDefeated: (bossId: string) => void;
   onModuleInstalled: (moduleId: string) => void;
+  onDiscoverApexFusion: (apexId: string) => void;
   onFinishRun: (
     summary: RunSummary,
     statsDelta: {
@@ -30,6 +38,9 @@ interface DiveScreenProps {
       cratesBroken: number;
       vaultsBreached: number;
       relaysActivated: number;
+      branchesTaken: number;
+      locksCracked: number;
+      apexFusionsForged: number;
       gauntletWavesCleared: number;
       installedModules: string[];
     }
@@ -61,14 +72,24 @@ const INITIAL_HUD: HudTelemetry = {
   bossActive: null,
   nearBeacon: false,
   nearRelay: false,
+  nearFabBench: false,
   nearSurface: false,
   beaconArrowDir: null,
   stratumBanner: null,
+  bossIntroCard: null,
+  activeBranchName: null,
+  activeTrialName: null,
+  lockVaultProgress: null,
+  activeApexIds: [],
+  subTiltNorm: 0,
+  recoilPulse: 0,
   miningCombo: 0,
   shieldActive: false,
   inThermalPlume: false,
   crushOverclock: false,
   capsuleAvailable: false,
+  capsulesLeft: 1,
+  weaponsDisabled: false,
   stratumMechanic: 'CROSS-CURRENT DRIFT',
   drillHeatRatio: 0,
   hoisting: false,
@@ -83,10 +104,12 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
   mode,
   startDepthM,
   customSeedCode,
+  trialId,
   pauseSignal = 0,
   onDiscoverOre,
   onBossDefeated,
   onModuleInstalled,
+  onDiscoverApexFusion,
   onFinishRun,
 }) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
@@ -99,6 +122,8 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
   const [paused, setPaused] = useState(false);
   const [beaconState, setBeaconState] = useState<BeaconChoiceState | null>(null);
   const [relayState, setRelayState] = useState<RelayEventState | null>(null);
+  const [branchForkState, setBranchForkState] = useState<BranchForkState | null>(null);
+  const [fabBenchState, setFabBenchState] = useState<FabBenchState | null>(null);
   const [emergencyReason, setEmergencyReason] = useState<string | null>(null);
   const [adBusy, setAdBusy] = useState(false);
 
@@ -127,15 +152,19 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
         onHudUpdate: (h) => setHud(h),
         onBeaconOpen: (st) => setBeaconState(st),
         onRelayOpen: (st) => setRelayState(st),
+        onBranchForkOpen: (st) => setBranchForkState(st),
+        onFabBenchOpen: (st) => setFabBenchState(st),
         onEmergencyOffer: (reason) => setEmergencyReason(reason),
         onRunEnd: (summary) => {
           onFinishRun(summary, engine.getRunStatsDelta());
         },
         onDiscoverOre,
         onDiscoverModule: onModuleInstalled,
+        onDiscoverApexFusion,
         onBossDefeated,
       },
-      customSeedCode
+      customSeedCode,
+      trialId
     );
     engineRef.current = engine;
 
@@ -158,7 +187,7 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
 
   // Android Hardware Back Button triggers safe in-dive pause
   useEffect(() => {
-    if (pauseSignal > 0 && !paused && !beaconState && !relayState && !emergencyReason) {
+    if (pauseSignal > 0 && !paused && !beaconState && !relayState && !branchForkState && !fabBenchState && !emergencyReason) {
       setPaused(true);
       engineRef.current?.setHoldingFire(false);
       engineRef.current?.setPaused(true);
@@ -167,7 +196,7 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
 
   const handleViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     foleyAudio.unlock();
-    if (paused || beaconState || relayState || emergencyReason) return;
+    if (paused || beaconState || relayState || branchForkState || fabBenchState || emergencyReason) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const lx = e.clientX - rect.left;
     const ly = e.clientY - rect.top;
@@ -301,6 +330,7 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
               subText={`${hud.pressureBar}b`}
               ratio={Math.min(1, hud.pressureRatio)}
               warning={hud.pressureRatio > 0.88}
+              tremor={Math.max(hud.recoilPulse * 0.7, hud.pressureRatio > 0.9 ? 0.65 : 0)}
               size={74}
               accentColor="#19C5D6"
             />
@@ -310,6 +340,7 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
               subText={`/${hud.maxHull}`}
               ratio={hud.hull / Math.max(1, hud.maxHull)}
               warning={hud.hull < hud.maxHull * 0.28}
+              tremor={hud.recoilPulse * 0.45}
               size={74}
               accentColor="#23C97F"
               invertDanger
@@ -357,14 +388,48 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
           </div>
         </div>
 
-        {/* Stratum Nameplate + Active Status Pills */}
+        {/* Stratum Nameplate + Active Branch / Trial / Status Pills */}
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, padding: '0 2px', flexWrap: 'wrap' }}>
           <span className="brass-strip" style={{ fontSize: 10.5 }}>
             {hud.gauntletWave
               ? `GAUNTLET ${hud.gauntletWave.current}/${hud.gauntletWave.total} · ${hud.stratumName}`
+              : hud.activeTrialName
+              ? `TRIAL · ${hud.activeTrialName}`
               : `S${hud.stratumIndex} · ${hud.stratumName}`}
           </span>
-          <div style={{ display: 'flex', gap: 5, alignItems: 'center' }}>
+          <div style={{ display: 'flex', gap: 5, alignItems: 'center', flexWrap: 'wrap' }}>
+            {hud.activeBranchName && (
+              <span
+                style={{
+                  background: 'rgba(10, 42, 54, 0.92)',
+                  border: '1.5px solid #3FE8EC',
+                  borderRadius: 6,
+                  padding: '2px 6px',
+                  fontSize: 10,
+                  fontWeight: 900,
+                  color: '#7CF8FF',
+                  fontFamily: 'var(--font-mono)',
+                }}
+              >
+                {hud.activeBranchName.split(' ')[0].toUpperCase()}
+              </span>
+            )}
+            {hud.activeApexIds.length > 0 && (
+              <span
+                style={{
+                  background: 'rgba(72, 42, 6, 0.94)',
+                  border: '1.5px solid #FFE066',
+                  borderRadius: 6,
+                  padding: '2px 6px',
+                  fontSize: 10,
+                  fontWeight: 900,
+                  color: '#FFE678',
+                  fontFamily: 'var(--font-mono)',
+                }}
+              >
+                APEX ×{hud.activeApexIds.length}
+              </span>
+            )}
             {hud.crushOverclock && (
               <span
                 style={{
@@ -547,6 +612,64 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
         </div>
       )}
 
+      {/* A4: CINEMATIC BOSS ENTRANCE STENCIL NAMEPLATE SLASH */}
+      {hud.bossIntroCard && (
+        <div
+          className="boss-slash-banner"
+          style={{
+            position: 'absolute',
+            left: 12,
+            right: 12,
+            top: '36%',
+            zIndex: 25,
+            pointerEvents: 'none',
+            background: 'linear-gradient(90deg, rgba(6,18,28,0.06) 0%, rgba(16,28,38,0.96) 15%, rgba(16,28,38,0.96) 85%, rgba(6,18,28,0.06) 100%)',
+            borderTop: '3px solid #FF8C24',
+            borderBottom: '3px solid #FFD042',
+            padding: '12px 16px',
+            textAlign: 'center',
+            boxShadow: '0 10px 30px rgba(0,0,0,0.75)',
+          }}
+        >
+          <div style={{ fontSize: 11, fontWeight: 900, letterSpacing: '0.18em', color: '#FF9A3C', fontFamily: 'var(--font-mono)' }}>
+            ▲ MECHANICAL HOSTILE DETECTED · {hud.bossIntroCard.code} ▲
+          </div>
+          <div style={{ fontSize: 22, fontWeight: 900, letterSpacing: '0.06em', color: '#FFFDF5', marginTop: 3, textShadow: '0 2px 10px rgba(255,140,36,0.65)' }}>
+            {hud.bossIntroCard.name.toUpperCase()}
+          </div>
+          <div style={{ fontSize: 10.5, fontWeight: 800, color: '#6CF8FF', letterSpacing: '0.1em', marginTop: 3 }}>
+            DESTROY SIDE HARDPOINT PODS TO EXPOSE REACTOR CORE
+          </div>
+        </div>
+      )}
+
+      {/* LOCK VAULT HOLD PROGRESS BANNER */}
+      {hud.lockVaultProgress !== null && (
+        <div
+          style={{
+            position: 'absolute',
+            left: '50%',
+            top: 'calc(142px + var(--safe-top))',
+            transform: 'translateX(-50%)',
+            zIndex: 19,
+            pointerEvents: 'none',
+            background: 'rgba(6, 26, 32, 0.94)',
+            border: '2px solid #4DF0A6',
+            borderRadius: 9,
+            padding: '6px 14px',
+            minWidth: 210,
+            textAlign: 'center',
+          }}
+        >
+          <div style={{ fontSize: 11, fontWeight: 900, color: '#6EFFC0', fontFamily: 'var(--font-mono)' }}>
+            PRESSURIZED VAULT LOCK · {Math.round(hud.lockVaultProgress * 100)}%
+          </div>
+          <div style={{ height: 6, background: '#102832', borderRadius: 4, marginTop: 4, overflow: 'hidden' }}>
+            <div style={{ width: `${Math.round(hud.lockVaultProgress * 100)}%`, height: '100%', background: '#4DF0A6' }} />
+          </div>
+        </div>
+      )}
+
       {/* RIGHT PRESSURIZED GLASS CARGO HOPPER + SALVAGE CAPSULE + SYNERGY PILLS */}
       <div
         style={{
@@ -567,9 +690,10 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
           maxCargoKg={hud.maxCargoKg}
           cargoValue={hud.cargoValue}
           chunks={hud.cargoChunks}
+          tiltNorm={hud.subTiltNorm}
         />
 
-        {/* Deployable Salvage Capsule (1x per Dive — banks cargo & sheds weight immediately!) */}
+        {/* Deployable Salvage Capsule (1x base, 2x with Excavation Capstone!) */}
         {hud.capsuleAvailable && (
           <button
             type="button"
@@ -578,7 +702,7 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
             onPointerDown={(e) => e.stopPropagation()}
             onClick={() => engineRef.current?.launchSalvageCapsule()}
           >
-            BUOY +{hud.cargoValue}
+            BUOY{hud.capsulesLeft > 1 ? ` ×${hud.capsulesLeft}` : ''} +{hud.cargoValue}
           </button>
         )}
 
@@ -602,8 +726,8 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
         ))}
       </div>
 
-      {/* CONTEXTUAL BEACON DOCK / RELAY POD / SURFACE HOIST TRIGGER */}
-      {(hud.nearBeacon || hud.nearRelay || hud.nearSurface) && !beaconState && !relayState && !paused && (
+      {/* CONTEXTUAL BEACON DOCK / RELAY POD / FAB BENCH / SURFACE HOIST TRIGGER */}
+      {(hud.nearBeacon || hud.nearRelay || hud.nearFabBench || hud.nearSurface) && !beaconState && !relayState && !branchForkState && !fabBenchState && !paused && (
         <div
           style={{
             position: 'absolute',
@@ -622,6 +746,16 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
               onClick={() => engineRef.current?.dockAtNearbyBeacon()}
             >
               DOCK BEACON · BANK &amp; MODULE
+            </button>
+          ) : hud.nearFabBench ? (
+            <button
+              type="button"
+              className="brass-btn brass-btn-hero"
+              style={{ padding: '12px 20px', fontSize: 14, whiteSpace: 'nowrap' }}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={() => engineRef.current?.openNearbyFabBench()}
+            >
+              USE FABRICATION BENCH
             </button>
           ) : hud.nearRelay ? (
             <button
@@ -717,7 +851,7 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
         />
         <RotaryTriggerButton
           icon="gui_harpoon"
-          label="FIRE"
+          label={hud.weaponsDisabled ? 'SURGE' : 'FIRE'}
           cooldownRatio={hud.weaponCooldownRatio}
           variant="gold"
           onPress={() => engineRef.current?.setHoldingFire(true)}
@@ -732,6 +866,141 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
           onPress={() => engineRef.current?.triggerBallastPurge()}
         />
       </div>
+
+      {/* B1: ABYSSAL FORK JUNCTION MODAL (2 Divergent Trench Branches at Stratum Gates!) */}
+      {branchForkState && (
+        <div className="modal-backdrop" onPointerDown={(e) => e.stopPropagation()}>
+          <div className="marine-plate" style={{ padding: 16, width: '100%' }}>
+            <div className="brass-strip" style={{ marginBottom: 8 }}>
+              STRATUM {branchForkState.stratumIndex} GATE · {branchForkState.depthM}M FORK
+            </div>
+            <h3 style={{ margin: '0 0 6px', fontSize: 18, color: 'var(--ink-primary)' }}>
+              Choose Trench Descent Route
+            </h3>
+            <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginBottom: 12 }}>
+              Hydraulic bulkhead sonar detected two distinct geological canyons ahead. Pick your route for this stratum:
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 9 }}>
+              {branchForkState.options.map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => {
+                    setBranchForkState(null);
+                    engineRef.current?.selectTrenchBranch(opt.id);
+                  }}
+                  style={{
+                    padding: 12,
+                    borderRadius: 10,
+                    border: `2px solid ${opt.accentHex}`,
+                    background: 'var(--bg-plate-alt)',
+                    color: 'var(--ink-primary)',
+                    textAlign: 'left',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                    <strong style={{ fontSize: 15 }}>{opt.name}</strong>
+                    <span className="tag-pill" style={{ color: opt.accentHex, borderColor: opt.accentHex }}>
+                      {opt.tag}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: 12.5, fontWeight: 800, color: 'var(--text-green)', marginTop: 5 }}>
+                    ▲ {opt.upside}
+                  </div>
+                  <div style={{ fontSize: 12, fontWeight: 700, color: 'var(--text-warn)', marginTop: 2 }}>
+                    ▼ {opt.risk}
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* B5: DERELICT FABRICATION BENCH MODAL (Overclock / Convert Cargo / Overloaded Relics!) */}
+      {fabBenchState && (
+        <div className="modal-backdrop" onPointerDown={(e) => e.stopPropagation()}>
+          <div className="marine-plate modal-scroll" style={{ padding: 16 }}>
+            <div className="brass-strip" style={{ marginBottom: 8 }}>
+              DERELICT FABRICATION BENCH · {fabBenchState.depthM}M
+            </div>
+            <h3 style={{ margin: '0 0 6px', fontSize: 17.5, color: 'var(--ink-primary)' }}>
+              Field Engineering Workbench
+            </h3>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 10 }}>
+              {fabBenchState.upgradeableModule && (
+                <button
+                  type="button"
+                  className="brass-btn"
+                  style={{ justifyContent: 'space-between', padding: '10px 12px', fontSize: 12 }}
+                  onClick={() => {
+                    const id = fabBenchState.upgradeableModule!.id;
+                    setFabBenchState(null);
+                    engineRef.current?.resolveFabBench('overclock', id);
+                  }}
+                >
+                  <span>FORGE {fabBenchState.upgradeableModule.name.toUpperCase()}</span>
+                  <span>MK-{fabBenchState.upgradeableModule.nextTier === 3 ? 'III' : 'II'} FREE</span>
+                </button>
+              )}
+              {fabBenchState.cargoValue > 0 && (
+                <button
+                  type="button"
+                  className="brass-btn brass-btn-teal"
+                  style={{ justifyContent: 'space-between', padding: '10px 12px', fontSize: 12 }}
+                  onClick={() => {
+                    setFabBenchState(null);
+                    engineRef.current?.resolveFabBench('convert_cargo');
+                  }}
+                >
+                  <span>SMELT {fabBenchState.cargoKg}kg CARGO</span>
+                  <span>+55% HULL · FULL O2</span>
+                </button>
+              )}
+
+              <div style={{ fontSize: 11, fontWeight: 900, color: 'var(--text-warn)', marginTop: 4, letterSpacing: '0.06em' }}>
+                OR INSTALL OVERLOADED PROTOTYPE RELIC (HIGH RISK / REWARD):
+              </div>
+              {fabBenchState.relicOptions.map((rel) => (
+                <button
+                  key={rel.id}
+                  type="button"
+                  onClick={() => {
+                    setFabBenchState(null);
+                    engineRef.current?.resolveFabBench('relic', rel.id);
+                  }}
+                  style={{
+                    padding: 10,
+                    borderRadius: 9,
+                    border: `2px solid ${rel.accentHex}`,
+                    background: 'var(--bg-plate-alt)',
+                    color: 'var(--ink-primary)',
+                    textAlign: 'left',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <strong style={{ fontSize: 13.5 }}>{rel.name}</strong>
+                  <div style={{ fontSize: 12, fontWeight: 800, color: 'var(--text-green)', marginTop: 3 }}>▲ {rel.upside}</div>
+                  <div style={{ fontSize: 11.5, fontWeight: 700, color: 'var(--text-danger)', marginTop: 2 }}>▼ {rel.tradeoff}</div>
+                </button>
+              ))}
+
+              <button
+                type="button"
+                className="brass-btn brass-btn-secondary"
+                style={{ marginTop: 4 }}
+                onClick={() => {
+                  setFabBenchState(null);
+                  engineRef.current?.resolveFabBench('skip');
+                }}
+              >
+                LEAVE BENCH &amp; CONTINUE
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* MID-DIVE TACTICAL RELAY POD EVENT MODAL (2 Engineering Choices) */}
       {relayState && (
@@ -791,6 +1060,54 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {/* B2: TIER-4 APEX ENGINEERING PROTOTYPE FUSION CARD! */}
+              {beaconState.apexFusion && (
+                <button
+                  type="button"
+                  className="apex-card-glow"
+                  onClick={() => {
+                    const apId = beaconState.apexFusion!.id;
+                    setBeaconState(null);
+                    engineRef.current?.installApexFusionAndResume(apId);
+                  }}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 10,
+                    padding: 11,
+                    borderRadius: 11,
+                    border: `2.5px solid ${beaconState.apexFusion.accentHex}`,
+                    background: 'linear-gradient(135deg, rgba(245,187,10,0.22) 0%, rgba(25,197,214,0.18) 100%)',
+                    color: 'var(--ink-primary)',
+                    textAlign: 'left',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <ModuleAtlasIcon
+                    category={beaconState.apexFusion.iconCategory}
+                    atlasIndex={beaconState.apexFusion.iconAtlasIndex}
+                    size={54}
+                    rarity="prototype"
+                  />
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, alignItems: 'center' }}>
+                      <strong style={{ fontSize: 15, color: 'var(--text-gold)' }}>
+                        ★ {beaconState.apexFusion.name}
+                      </strong>
+                      <span className="brass-strip" style={{ fontSize: 9.5, padding: '2px 6px' }}>
+                        APEX FUSION
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 11.5, fontWeight: 900, color: 'var(--text-teal)', marginTop: 3 }}>
+                      {beaconState.apexFusion.pair[0]} + {beaconState.apexFusion.pair[1]}
+                    </div>
+                    <div style={{ fontSize: 12.5, fontWeight: 700, color: 'var(--ink-primary)', marginTop: 3, lineHeight: 1.3 }}>
+                      {beaconState.apexFusion.signatureEffect}
+                    </div>
+                  </div>
+                </button>
+              )}
+
               {beaconState.choices.map((ch) => {
                 const mod = ch.module;
                 return (
@@ -859,13 +1176,13 @@ export const DiveScreen: React.FC<DiveScreenProps> = ({
                     type="button"
                     className="brass-btn brass-btn-secondary"
                     style={{ fontSize: 11.5, padding: '9px 6px' }}
-                    disabled={hud.runCredits < 40}
+                    disabled={!beaconState.freeRerollAvailable && hud.runCredits < 40}
                     onClick={() => {
                       const next = engineRef.current?.rerollBeaconChoices(beaconState);
                       if (next) setBeaconState(next);
                     }}
                   >
-                    REROLL (40 CR)
+                    {beaconState.freeRerollAvailable ? 'REROLL (FREE!)' : 'REROLL (40 CR)'}
                   </button>
                 )}
                 {!beaconState.bonusChoiceUsed && (

@@ -1,3 +1,4 @@
+import type { TrenchBranchDef } from '../game/trials';
 import type { DiveMode, OreId } from '../game/types';
 import { getStratumForDepth, ORE_MAP, STRATA } from '../game/worldData';
 
@@ -13,6 +14,8 @@ export type EntityKind =
   | 'salvage_crate'
   | 'docking_beacon'
   | 'relay_pod'
+  | 'fab_bench'
+  | 'lock_vault'
   | 'thermal_vent'
   | 'naval_mine'
   | 'defense_turret'
@@ -38,6 +41,9 @@ export interface WorldEntity {
   revealedTimer: number;
   beaconUsed?: boolean;
   relayUsed?: boolean;
+  fabUsed?: boolean;
+  lockProgress?: number; // 0..7s hold timer for Pressurized Extraction Lock
+  lockCompleted?: boolean;
   parentBossId?: number;
   hardpointSlot?: -1 | 1;
   fireCooldown: number;
@@ -96,11 +102,25 @@ export class TrenchWorldGenerator {
   private generatedChunks = new Set<number>();
   private nextEntityId = 1;
   private spawnedBossIndices = new Set<number>();
+  private activeBranch: TrenchBranchDef | null = null;
+  private mineDensityMult = 1.0;
+  private turretDensityMult = 1.0;
 
-  constructor(seed: number, mode: DiveMode, ascension: number) {
+  constructor(
+    seed: number,
+    mode: DiveMode,
+    ascension: number,
+    opts?: { mineDensityMult?: number; turretDensityMult?: number }
+  ) {
     this.baseSeed = seed;
     this.mode = mode;
     this.ascension = Math.max(1, ascension);
+    this.mineDensityMult = opts?.mineDensityMult ?? 1.0;
+    this.turretDensityMult = opts?.turretDensityMult ?? 1.0;
+  }
+
+  public setBranchModifier(branch: TrenchBranchDef | null): void {
+    this.activeBranch = branch;
   }
 
   public ensureChunksAround(worldY: number, entities: WorldEntity[]): void {
@@ -349,8 +369,9 @@ export class TrenchWorldGenerator {
       });
     }
 
-    // 2) Mineral Geodes (4 to 6 rich veins per chunk!)
-    const oreCount = rng.int(4, 6);
+    // 2) Mineral Geodes (4 to 6 rich veins per chunk, boosted by Crystal Fissure Branch!)
+    const branchOreMult = this.activeBranch?.oreMult ?? 1.0;
+    const oreCount = Math.max(3, Math.round(rng.int(4, 6) * branchOreMult));
     for (let i = 0; i < oreCount; i++) {
       const oreId = pickOreForStratum(stratum.index, rng);
       const ore = ORE_MAP[oreId];
@@ -410,7 +431,9 @@ export class TrenchWorldGenerator {
     }
 
     // 3b) Riveted Sunken Alloy Salvage Crates (guaranteed Scrap Alloy + Hull Patch + Credits!)
-    if (rng.next() < 0.72) {
+    const extraCrates = this.activeBranch?.crateBonus ?? 0;
+    const crateRolls = (rng.next() < 0.72 ? 1 : 0) + (extraCrates > 0 && rng.next() < 0.65 ? 1 : 0);
+    for (let cr = 0; cr < crateRolls; cr++) {
       const crX = rng.range(90, WORLD_WIDTH - 90);
       const crY = yTop + rng.range(60, CHUNK_HEIGHT - 60);
       const crHp = (34 + stratum.index * 16) * ascHpMult;
@@ -467,13 +490,14 @@ export class TrenchWorldGenerator {
       });
     }
 
-    // 3d) Mid-Dive Tactical Sunken Research Relay Pod (2-choice non-combat engineering event!)
-    if (chunkIdx >= 1 && chunkIdx % 2 === 1 && rng.next() < 0.78) {
-      const rx = Math.max(105, Math.min(WORLD_WIDTH - 105, channelCenterX + rng.range(-70, 70)));
+    // 3d) Mid-Dive Tactical Sunken Research Relay Pod OR Derelict Fabrication Bench!
+    if (chunkIdx >= 1 && chunkIdx % 2 === 1 && rng.next() < 0.82) {
+      const isFabBench = chunkIdx >= 3 && (chunkIdx % 4 === 3 || (this.activeBranch?.id === 'derelict_armory' && rng.next() < 0.55));
+      const rx = Math.max(105, Math.min(WORLD_WIDTH - 105, channelCenterX + rng.range(-65, 65)));
       const ry = yTop + rng.range(115, CHUNK_HEIGHT - 115);
       out.push({
         id: this.nextEntityId++,
-        kind: 'relay_pod',
+        kind: isFabBench ? 'fab_bench' : 'relay_pod',
         x: rx,
         y: ry,
         vx: 0,
@@ -481,15 +505,45 @@ export class TrenchWorldGenerator {
         radius: 30,
         hp: 99999,
         maxHp: 99999,
-        spriteKey: 'prop_relay_pod',
+        spriteKey: isFabBench ? 'prop_docking_beacon' : 'prop_relay_pod',
         rotation: 0,
         stratumIndex: stratum.index,
         revealedTimer: 0,
         relayUsed: false,
+        fabUsed: false,
         fireCooldown: 0,
         phaseTimer: 0,
         originX: rx,
         originY: ry,
+        hitFlash: 0,
+        alive: true,
+      });
+    }
+
+    // 3e) Pressurized Extraction Lock Vault (Hold-the-Zone 7s while drones converge for mega payout!)
+    if (chunkIdx >= 2 && chunkIdx % 3 === 2 && rng.next() < 0.72) {
+      const lx = Math.max(125, Math.min(WORLD_WIDTH - 125, channelCenterX + rng.range(-55, 55)));
+      const ly = yTop + CHUNK_HEIGHT * 0.62;
+      out.push({
+        id: this.nextEntityId++,
+        kind: 'lock_vault',
+        x: lx,
+        y: ly,
+        vx: 0,
+        vy: 0,
+        radius: 32,
+        hp: 99999,
+        maxHp: 99999,
+        spriteKey: 'prop_salvage_crate',
+        rotation: 0,
+        stratumIndex: stratum.index,
+        revealedTimer: 0,
+        lockProgress: 0,
+        lockCompleted: false,
+        fireCooldown: 0,
+        phaseTimer: 0,
+        originX: lx,
+        originY: ly,
         hitFlash: 0,
         alive: true,
       });
@@ -524,8 +578,11 @@ export class TrenchWorldGenerator {
       });
     }
 
-    // 5) Hydrothermal Vent Chimneys (Stratum 4+ or occasional deep Stratum 3)
-    if (stratum.index >= 4 || (stratum.index === 3 && rng.next() < 0.35)) {
+    // 5) Hydrothermal Vent Chimneys (Stratum 4+ or occasional deep Stratum 3 / Geothermal Express branch)
+    const ventCount =
+      (stratum.index >= 4 || (stratum.index === 3 && rng.next() < 0.35) ? 1 : 0) +
+      (this.activeBranch?.ventBonus ? (rng.next() < 0.7 ? 1 : 0) : 0);
+    for (let v = 0; v < ventCount; v++) {
       const vx = rng.range(95, WORLD_WIDTH - 95);
       const vy = yTop + rng.range(120, CHUNK_HEIGHT - 60);
       out.push({
@@ -552,8 +609,9 @@ export class TrenchWorldGenerator {
     }
 
     // 6) 100% Mechanical & Geological Hazards
-    // Moored Naval Mines (active threat from Stratum 1 through 5!)
-    const mineCount = stratum.index === 1 ? rng.int(1, 2) : rng.int(2, 2 + Math.floor(stratum.index / 2));
+    const hazMult = (this.activeBranch?.hazardMult ?? 1.0) * this.mineDensityMult;
+    const baseMines = stratum.index === 1 ? rng.int(1, 2) : rng.int(2, 2 + Math.floor(stratum.index / 2));
+    const mineCount = Math.max(1, Math.min(6, Math.round(baseMines * hazMult)));
     for (let i = 0; i < mineCount; i++) {
       const mx = rng.range(85, WORLD_WIDTH - 85);
       const my = yTop + rng.range(55, CHUNK_HEIGHT - 55);
@@ -582,8 +640,12 @@ export class TrenchWorldGenerator {
     }
 
     // Autonomous Sunken Defense Turrets (Stratum 2+)
-    if (stratum.index >= 2 && rng.next() < 0.78) {
-      const side = rng.next() < 0.5 ? -1 : 1;
+    const turretRolls =
+      stratum.index >= 2
+        ? Math.round((rng.next() < 0.78 * (this.activeBranch?.hazardMult ?? 1) ? 1 : 0) * this.turretDensityMult)
+        : 0;
+    for (let tr = 0; tr < Math.min(3, turretRolls); tr++) {
+      const side = (tr + (rng.next() < 0.5 ? 0 : 1)) % 2 === 0 ? -1 : 1;
       const tx = side < 0 ? rng.range(64, 118) : rng.range(WORLD_WIDTH - 118, WORLD_WIDTH - 64);
       const ty = yTop + rng.range(80, CHUNK_HEIGHT - 80);
       const thp = (48 + stratum.index * 26) * ascHpMult;

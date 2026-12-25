@@ -21,6 +21,7 @@ export interface SpriteDrawItem {
   rotation: number;
   hitFlash?: number;
   sonarGlow?: number;
+  emissivePulse?: number;
   alpha?: number;
   tintRgb?: [number, number, number];
 }
@@ -39,6 +40,9 @@ export interface LightingUniforms {
   lampCosHalf: number;
   thermalGlowPos: [number, number];
   thermalStrength: number;
+  timeSec: number;
+  causticStrength: number;
+  thermalShimmer: number;
 }
 
 const VERT_SRC = `#version 300 es
@@ -92,10 +96,23 @@ uniform vec2 u_thermalPos;
 uniform float u_thermalStrength;
 uniform float u_hitFlash;
 uniform float u_sonarGlow;
+uniform float u_emissivePulse;
 uniform float u_alpha;
 uniform vec3 u_tintColor;
+uniform float u_time;
+uniform float u_causticStrength;
+uniform float u_thermalShimmer;
 
 out vec4 outColor;
+
+/** Fast procedural dual-wave underwater sunlight caustic interference field */
+float evalCaustic(vec2 wp, float t) {
+  vec2 p = wp * 0.022;
+  float w1 = sin(p.x * 2.1 + t * 1.85 + cos(p.y * 1.7 - t * 1.25));
+  float w2 = sin((p.x * 1.4 - p.y * 2.2) - t * 1.55 + sin(p.x * 1.9 + t * 0.95));
+  float ridge = 1.0 - abs(w1 + w2) * 0.5;
+  return pow(clamp(ridge, 0.0, 1.0), 4.0);
+}
 
 vec3 evalSpotLamp(vec2 lampPos, vec2 fragPos, vec3 N, vec3 baseCol, float metallic, float gloss) {
   vec2 toFrag = fragPos - lampPos;
@@ -121,11 +138,16 @@ vec3 evalSpotLamp(vec2 lampPos, vec2 fragPos, vec3 N, vec3 baseCol, float metall
 }
 
 void main() {
-  vec4 alb = texture(u_albedo, v_uv);
+  vec2 uv = v_uv;
+  if (u_thermalShimmer > 0.01) {
+    float wave = sin(v_worldPos.y * 0.075 - u_time * 7.2 + v_worldPos.x * 0.04) * 0.0045 * u_thermalShimmer;
+    uv.x = clamp(uv.x + wave, 0.002, 0.998);
+  }
+  vec4 alb = texture(u_albedo, uv);
   if (alb.a < 0.04) discard;
   alb.rgb *= u_tintColor;
 
-  vec3 nSample = texture(u_normal, v_uv).rgb * 2.0 - 1.0;
+  vec3 nSample = texture(u_normal, uv).rgb * 2.0 - 1.0;
   float c = cos(u_rotation);
   float s = sin(u_rotation);
   // Rotate normal XY with sprite rotation (note screen Y is downward so flip normal Y appropriately)
@@ -135,7 +157,7 @@ void main() {
     max(0.15, nSample.z)
   ));
 
-  vec3 mask = texture(u_mask, v_uv).rgb;
+  vec3 mask = texture(u_mask, uv).rgb;
   float ao = mix(0.45, 1.0, mask.r);
   float metallic = mask.g;
   float gloss = mask.b;
@@ -149,22 +171,42 @@ void main() {
   vec3 ambientLight = alb.rgb * ao * (0.24 + u_ambient * 0.62) * mix(vec3(0.48, 0.78, 0.86), vec3(1.0, 0.99, 0.95), u_ambient);
   vec3 sunLight = (alb.rgb * sunNdl * 0.72 + mix(vec3(0.9, 0.98, 1.0), alb.rgb, metallic) * sunSpec * 0.55) * u_ambient * ao;
 
+  // Real-Time Animated Sunlit Water Caustics projected onto upward-facing 3D normal surfaces (0..420m)
+  vec3 causticLight = vec3(0.0);
+  if (u_causticStrength > 0.01) {
+    float cPat = evalCaustic(v_worldPos, u_time);
+    float upMask = clamp(0.42 + N.y * 0.45 + N.z * 0.28, 0.15, 1.0);
+    causticLight = vec3(0.56, 0.96, 1.0) * cPat * u_causticStrength * upMask * (0.38 + gloss * 0.48) * ao;
+  }
+
   // Twin dynamic sweeping headlamps
   vec3 lamp1 = evalSpotLamp(u_lamp1, v_worldPos, N, alb.rgb, metallic, gloss);
   vec3 lamp2 = evalSpotLamp(u_lamp2, v_worldPos, N, alb.rgb, metallic, gloss);
 
-  // Hydrothermal amber bottom-fill light in deep chasm
+  // Hydrothermal amber bottom-fill light with live magma flicker in deep chasm
   vec3 thermal = vec3(0.0);
   if (u_thermalStrength > 0.01) {
     vec2 td = v_worldPos - u_thermalPos;
     float tdist = length(td);
-    float tatten = max(0.0, 1.0 - tdist / 260.0);
+    float tatten = max(0.0, 1.0 - tdist / 270.0);
     vec3 tL = normalize(vec3(-td.x, td.y, 45.0));
     float tndl = max(0.0, dot(N, tL));
-    thermal = vec3(1.0, 0.44, 0.10) * tatten * tatten * u_thermalStrength * (alb.rgb * tndl + vec3(0.18));
+    float flicker = 0.84 + 0.16 * sin(u_time * 9.5 + v_worldPos.x * 0.05);
+    thermal = vec3(1.0, 0.46, 0.12) * tatten * tatten * u_thermalStrength * flicker * (alb.rgb * tndl + vec3(0.20));
   }
 
-  vec3 lit = ambientLight + sunLight + (lamp1 + lamp2) * ao + thermal;
+  // Wet-Metallic Underwater Rim Fresnel sheen for crisp 3D depth separation
+  float fresnel = pow(1.0 - clamp(N.z, 0.0, 1.0), 2.5);
+  vec3 rimTint = mix(vec3(0.22, 0.78, 0.92), vec3(1.0, 0.88, 0.58), u_thermalStrength * 0.55);
+  vec3 wetRim = rimTint * fresnel * (0.16 + gloss * 0.24 + metallic * 0.18) * (0.45 + u_ambient * 0.55);
+
+  vec3 lit = ambientLight + sunLight + causticLight + (lamp1 + lamp2) * ao + thermal + wetRim;
+
+  // Subsurface Crystal / Reactor Core Emissive Pulse
+  if (u_emissivePulse > 0.01) {
+    float ep = 0.58 + 0.42 * sin(u_time * 5.2 + v_worldPos.y * 0.03);
+    lit += alb.rgb * u_emissivePulse * ep * 0.52;
+  }
 
   // Acoustic Sonar reveal rim pulse
   if (u_sonarGlow > 0.01) {
@@ -306,7 +348,8 @@ export class WebGL2NormalRenderer {
         'u_albedo', 'u_normal', 'u_mask',
         'u_ambient', 'u_fogColor', 'u_lamp1', 'u_lamp2', 'u_lampDir',
         'u_lampRange', 'u_lampCosHalf', 'u_thermalPos', 'u_thermalStrength',
-        'u_hitFlash', 'u_sonarGlow', 'u_alpha', 'u_tintColor',
+        'u_hitFlash', 'u_sonarGlow', 'u_emissivePulse', 'u_alpha', 'u_tintColor',
+        'u_time', 'u_causticStrength', 'u_thermalShimmer',
       ];
       for (const n of uNames) {
         this.uniforms[n] = gl.getUniformLocation(prog, n);
@@ -414,6 +457,9 @@ export class WebGL2NormalRenderer {
       gl.uniform1f(this.uniforms.u_lampCosHalf, light.lampCosHalf);
       gl.uniform2f(this.uniforms.u_thermalPos, light.thermalGlowPos[0], light.thermalGlowPos[1]);
       gl.uniform1f(this.uniforms.u_thermalStrength, light.thermalStrength);
+      gl.uniform1f(this.uniforms.u_time, light.timeSec);
+      gl.uniform1f(this.uniforms.u_causticStrength, light.causticStrength);
+      gl.uniform1f(this.uniforms.u_thermalShimmer, light.thermalShimmer);
 
       gl.uniform1i(this.uniforms.u_albedo, 0);
       gl.uniform1i(this.uniforms.u_normal, 1);
@@ -440,6 +486,7 @@ export class WebGL2NormalRenderer {
         gl.uniform1f(this.uniforms.u_rotation, it.rotation);
         gl.uniform1f(this.uniforms.u_hitFlash, it.hitFlash ?? 0);
         gl.uniform1f(this.uniforms.u_sonarGlow, it.sonarGlow ?? 0);
+        gl.uniform1f(this.uniforms.u_emissivePulse, it.emissivePulse ?? 0);
         gl.uniform1f(this.uniforms.u_alpha, it.alpha ?? 1);
         const tint = it.tintRgb ?? [1, 1, 1];
         gl.uniform3f(this.uniforms.u_tintColor, tint[0], tint[1], tint[2]);

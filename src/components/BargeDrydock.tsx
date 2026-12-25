@@ -1,12 +1,15 @@
 import React, { useMemo, useState } from 'react';
 import { foleyAudio } from '../audio/foleyAudio';
+import { APEX_FUSIONS } from '../game/apexFusions';
 import { getAscensionProfile } from '../game/ascension';
 import { CAMPAIGN_ACTS, HULL_LIVERIES, isCampaignActComplete, LIVERY_MAP } from '../game/campaign';
 import { CATEGORY_LABELS, MODULE_CATALOG, MODULE_MAP } from '../game/catalog';
 import { computeResearchRank, getUpgradeCost, REFINERY_RATES } from '../game/economy';
 import { exportSaveCode, importSaveCode, type OfflineWinchReward } from '../game/saveSystem';
 import { SYNERGY_LIST, SYNERGY_MAP } from '../game/synergies';
-import type { DiveMode, HullId, HullLiveryId, ModuleCategory, ModuleDef, SaveDataV1 } from '../game/types';
+import { TECH_BRANCH_META, TECH_TREE_NODES, type TechBranchId } from '../game/techTree';
+import { computeHullMilestoneTier, ENGINEERING_TRIALS, getExpeditionChainStage, getHullRecord } from '../game/trials';
+import type { DiveMode, HullId, HullLiveryId, ModuleCategory, ModuleDef, SaveDataV1, SeaStateMode } from '../game/types';
 import { ACHIEVEMENTS, HULL_MAP, HULLS, ORES, STRATA, WINCH_CHECKPOINTS } from '../game/worldData';
 import { AD_CONFIG, f7Bridge } from '../native/f7Bridge';
 import { BargeOceanCanvas } from './BargeOceanCanvas';
@@ -19,16 +22,17 @@ import {
 } from './MarineInstruments';
 
 type BargeTab = 'bridge' | 'drydock' | 'logbook' | 'ops';
-type LogSubTab = 'modules' | 'specimens' | 'synergies' | 'bosses' | 'depthmap';
+type LogSubTab = 'modules' | 'apex' | 'specimens' | 'synergies' | 'bosses' | 'depthmap';
 
 interface BargeDrydockProps {
   save: SaveDataV1;
   canClaimDaily: boolean;
   offlineReward: OfflineWinchReward | null;
   bannerVisible: boolean;
-  onLaunchDive: (mode: DiveMode, startDepthM: number, customSeed?: string) => void;
+  onLaunchDive: (mode: DiveMode, startDepthM: number, customSeed?: string, trialId?: string) => void;
   onUpdateSave: (updater: (prev: SaveDataV1) => SaveDataV1) => void;
   onClaimContract: (contractId: string) => void;
+  onClaimExpeditionChain: () => void;
   onClaimCampaignAct: (actNumber: number) => void;
   onOpenDaily: () => void;
   onOpenOffline: () => void;
@@ -84,6 +88,7 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
   onLaunchDive,
   onUpdateSave,
   onClaimContract,
+  onClaimExpeditionChain,
   onClaimCampaignAct,
   onOpenDaily,
   onOpenOffline,
@@ -95,6 +100,8 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
   const [launchDepthM, setLaunchDepthM] = useState<number>(0);
   const [showContracts, setShowContracts] = useState(false);
   const [showCampaign, setShowCampaign] = useState(false);
+  const [showTrials, setShowTrials] = useState(false);
+  const [techBranch, setTechBranch] = useState<TechBranchId>('excavation');
   const [liveryHint, setLiveryHint] = useState<string | null>(null);
   const [showLoadoutPicker, setShowLoadoutPicker] = useState(false);
   const [customSeedInput, setCustomSeedInput] = useState('');
@@ -129,10 +136,39 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
 
   const researchRank = useMemo(() => computeResearchRank(save), [save]);
   const activeContracts = save.contracts ?? [];
-  const claimableContractCount = useMemo(
-    () => activeContracts.filter((c) => !c.claimed && c.progress >= c.target).length,
-    [activeContracts]
+  const expChain = save.expeditionChain ?? { chainIndex: 0, stage: 1, progress: 0 };
+  const expChainStageDef = useMemo(
+    () => getExpeditionChainStage(expChain.chainIndex, expChain.stage),
+    [expChain.chainIndex, expChain.stage]
   );
+  const chainReadyToClaim = expChain.progress >= expChainStageDef.target;
+  const claimableContractCount = useMemo(
+    () =>
+      activeContracts.filter((c) => !c.claimed && c.progress >= c.target).length +
+      (chainReadyToClaim ? 1 : 0),
+    [activeContracts, chainReadyToClaim]
+  );
+  const unlockedTechSet = useMemo(() => new Set(save.techTreeUnlocked ?? []), [save.techTreeUnlocked]);
+
+  const unlockTechNode = (nodeId: string, costCr: number, costAl: number) => {
+    if (unlockedTechSet.has(nodeId) || save.credits < costCr || save.scrapAlloy < costAl) return;
+    foleyAudio.playApexFusionForge();
+    f7Bridge.impact('heavy');
+    onUpdateSave((p) => ({
+      ...p,
+      credits: p.credits - costCr,
+      scrapAlloy: p.scrapAlloy - costAl,
+      techTreeUnlocked: [...(p.techTreeUnlocked ?? []), nodeId],
+    }));
+  };
+
+  const cycleSeaState = () => {
+    const order: SeaStateMode[] = ['noon', 'morning', 'golden', 'night'];
+    const cur = save.settings.seaState && save.settings.seaState !== 'auto' ? save.settings.seaState : 'noon';
+    const next = order[(order.indexOf(cur) + 1) % order.length];
+    foleyAudio.playSwitchClick();
+    onUpdateSave((p) => ({ ...p, settings: { ...p.settings, seaState: next } }));
+  };
   const claimableCampaignCount = useMemo(
     () => CAMPAIGN_ACTS.filter((a) => !save.campaignClaimedActs.includes(a.act) && isCampaignActComplete(a, save)).length,
     [save]
@@ -317,7 +353,7 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
   const availableCheckpoints = WINCH_CHECKPOINTS.filter((d) => d <= save.winchCheckpointDepthM);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%', overflow: 'hidden' }}>
+    <div style={{ position: 'relative', display: 'flex', flexDirection: 'column', width: '100%', height: '100%', overflow: 'hidden' }}>
       {/* TOP RESEARCH BARGE TELEMETRY HEADER */}
       <header
         style={{
@@ -394,6 +430,7 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
             <BargeOceanCanvas
               hullId={selectedHull.id}
               theme={save.settings.theme}
+              seaState={save.settings.seaState ?? 'auto'}
               liveryCssFilter={activeLivery.cssFilter}
             />
 
@@ -513,20 +550,48 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
                   <span>INTRO</span>
                 </button>
               </div>
-              {offlineReward && (
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', pointerEvents: 'none' }}>
+                <div>
+                  {offlineReward && (
+                    <button
+                      type="button"
+                      className="brass-btn brass-btn-teal"
+                      style={{ padding: '4px 9px', fontSize: 10.5, pointerEvents: 'auto' }}
+                      onClick={() => {
+                        foleyAudio.playSwitchClick();
+                        onOpenOffline();
+                      }}
+                    >
+                      <GuiIcon name="gui_credits" size={14} />
+                      <span>WINCH +{offlineReward.credits}</span>
+                    </button>
+                  )}
+                </div>
                 <button
                   type="button"
-                  className="brass-btn brass-btn-teal"
-                  style={{ padding: '4px 9px', fontSize: 10.5, alignSelf: 'flex-start', pointerEvents: 'auto' }}
-                  onClick={() => {
-                    foleyAudio.playSwitchClick();
-                    onOpenOffline();
+                  onClick={cycleSeaState}
+                  style={{
+                    pointerEvents: 'auto',
+                    padding: '3px 8px',
+                    borderRadius: 6,
+                    border: '1.5px solid rgba(196, 142, 36, 0.85)',
+                    background: 'rgba(6, 22, 34, 0.78)',
+                    color: '#F4FCFF',
+                    fontSize: 9.5,
+                    fontWeight: 900,
+                    fontFamily: 'var(--font-mono)',
+                    cursor: 'pointer',
                   }}
                 >
-                  <GuiIcon name="gui_credits" size={14} />
-                  <span>WINCH +{offlineReward.credits}</span>
+                  SKY:{' '}
+                  {(save.settings.theme === 'dark'
+                    ? 'night'
+                    : save.settings.seaState && save.settings.seaState !== 'auto'
+                    ? save.settings.seaState
+                    : 'noon'
+                  ).toUpperCase()}
                 </button>
-              )}
+              </div>
             </div>
 
             {/* 3 Machined Brass Readiness Analog Dials Anchored Along Lower Ocean Rim */}
@@ -593,14 +658,15 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
               </div>
             </div>
 
-            {/* 4-Mode Selector (Expedition, Daily Seed, Endless, Deep-Core Gauntlet Boss Rush!) */}
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 5 }}>
+            {/* 5-Mode Selector (Expedition, Daily Seed, Endless, Deep-Core Gauntlet, 12 Engineering Trials!) */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, minmax(0, 1fr))', gap: 4 }}>
               {(
                 [
                   ['expedition', 'SURVEY', '5 Strata'],
-                  ['daily', 'DAILY', 'Fixed Map'],
+                  ['daily', 'DAILY', 'Fixed'],
                   ['endless', 'ENDLESS', '2500m+'],
                   ['gauntlet', 'GAUNTLET', '5 Bosses'],
+                  ['trial', 'TRIALS', `${(save.completedTrials ?? []).length}/12`],
                 ] as Array<[DiveMode, string, string]>
               ).map(([m, label, sub]) => (
                 <button
@@ -608,19 +674,24 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
                   type="button"
                   onClick={() => {
                     foleyAudio.playRatchetTick();
-                    setDiveMode(m);
+                    if (m === 'trial') {
+                      setShowTrials(true);
+                    } else {
+                      setDiveMode(m);
+                    }
                   }}
                   style={{
-                    padding: '6px 3px',
+                    padding: '6px 2px',
                     borderRadius: 9,
-                    border: `2px solid ${diveMode === m ? 'var(--safety-yellow)' : 'var(--brass-main)'}`,
+                    minWidth: 0,
+                    border: `2px solid ${diveMode === m ? 'var(--safety-yellow)' : m === 'trial' ? 'var(--turquoise)' : 'var(--brass-main)'}`,
                     background: diveMode === m ? 'rgba(245,187,10,0.24)' : 'var(--bg-plate-alt)',
                     color: 'var(--ink-primary)',
                     cursor: 'pointer',
                   }}
                 >
-                  <div style={{ fontSize: 11.5, fontWeight: 900 }}>{label}</div>
-                  <div style={{ fontSize: 10, fontWeight: 700, color: 'var(--ink-secondary)' }}>{sub}</div>
+                  <div style={{ fontSize: 10.5, fontWeight: 900, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{label}</div>
+                  <div style={{ fontSize: 9.5, fontWeight: 700, color: m === 'trial' ? 'var(--text-teal)' : 'var(--ink-secondary)' }}>{sub}</div>
                 </button>
               ))}
             </div>
@@ -946,9 +1017,126 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
                           </div>
                         )}
                       </div>
+
+                      {/* B6: Per-Hull Personal Best & Mastery Milestones (incentivizes mastering all 5 hulls!) */}
+                      {(() => {
+                        const hRec = getHullRecord(save, carouselHull.id);
+                        const hMil = computeHullMilestoneTier(hRec);
+                        return (
+                          <div style={{ marginTop: 9, paddingTop: 8, borderTop: '1px solid rgba(196,142,36,0.35)' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11, fontWeight: 900 }}>
+                              <span style={{ color: 'var(--ink-secondary)' }}>
+                                HULL SERVICE RECORD · {hMil.tier}/4 MEDALS
+                              </span>
+                              <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-green)' }}>
+                                +{hMil.bonusPct}% MASTERY
+                              </span>
+                            </div>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11, fontFamily: 'var(--font-mono)', color: 'var(--ink-primary)', marginTop: 3 }}>
+                              <span>DEPTH: {hRec.maxDepthM}m</span>
+                              <span>EXTRACTS: {hRec.extractions}</span>
+                              <span>BOSSES: {hRec.bossesDefeated}</span>
+                            </div>
+                            <div style={{ fontSize: 10.5, fontWeight: 700, color: 'var(--text-teal)', marginTop: 3 }}>
+                              NEXT: {hMil.nextGoalText}
+                            </div>
+                          </div>
+                        );
+                      })()}
                     </>
                   );
                 })()}
+              </section>
+
+              {/* B3: 18-NODE BARGE ENGINEERING TECH TREE (3 BRANCHES x 6 TIERS!) */}
+              <section className="marine-plate-compact" style={{ padding: 11 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+                  <span className="brass-strip">
+                    ENGINEERING TECH TREE ({unlockedTechSet.size}/18)
+                  </span>
+                  <span style={{ fontSize: 10.5, fontWeight: 800, color: 'var(--text-teal)' }}>PERMANENT PERKS</span>
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 5, marginBottom: 9 }}>
+                  {(['excavation', 'pressure', 'ordnance'] as TechBranchId[]).map((bKey) => {
+                    const meta = TECH_BRANCH_META[bKey];
+                    const bNodes = TECH_TREE_NODES.filter((n) => n.branch === bKey);
+                    const bOwned = bNodes.filter((n) => unlockedTechSet.has(n.id)).length;
+                    const active = techBranch === bKey;
+                    return (
+                      <button
+                        key={bKey}
+                        type="button"
+                        onClick={() => {
+                          foleyAudio.playRatchetTick();
+                          setTechBranch(bKey);
+                        }}
+                        style={{
+                          padding: '6px 4px',
+                          borderRadius: 8,
+                          border: `2px solid ${active ? meta.color : 'var(--brass-main)'}`,
+                          background: active ? 'rgba(245, 187, 10, 0.22)' : 'var(--bg-plate-alt)',
+                          color: 'var(--ink-primary)',
+                          cursor: 'pointer',
+                        }}
+                      >
+                        <div style={{ fontSize: 10.5, fontWeight: 900 }}>{meta.shortLabel}</div>
+                        <div style={{ fontSize: 10, fontFamily: 'var(--font-mono)', fontWeight: 800, color: 'var(--text-teal)' }}>
+                          {bOwned}/6
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {TECH_TREE_NODES.filter((n) => n.branch === techBranch).map((node) => {
+                    const owned = unlockedTechSet.has(node.id);
+                    const reqMet = !node.requires || unlockedTechSet.has(node.requires);
+                    const bossMet = !node.minBossesDefeated || save.stats.bossesDefeated >= node.minBossesDefeated;
+                    const canBuy = !owned && reqMet && bossMet && save.credits >= node.costCredits && save.scrapAlloy >= node.costAlloy;
+                    return (
+                      <div
+                        key={node.id}
+                        className="recessed-readout"
+                        style={{
+                          padding: '8px 10px',
+                          borderRadius: 9,
+                          borderColor: owned ? 'var(--emerald-ok)' : node.isCapstone ? 'var(--safety-yellow)' : 'var(--brass-main)',
+                          opacity: owned || reqMet ? 1 : 0.68,
+                        }}
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ fontSize: 12.5, fontWeight: 900, color: 'var(--ink-primary)' }}>
+                              T{node.tier} · {node.name}
+                            </div>
+                            <div style={{ fontSize: 11, fontWeight: 800, color: owned ? 'var(--text-green)' : 'var(--text-teal)' }}>
+                              {node.shortEffect}
+                            </div>
+                          </div>
+                          {owned ? (
+                            <span style={{ fontSize: 11, fontWeight: 900, color: 'var(--text-green)', flexShrink: 0 }}>ACTIVE ✓</span>
+                          ) : (
+                            <button
+                              type="button"
+                              className="brass-btn"
+                              style={{ padding: '5px 8px', fontSize: 10.5, flexShrink: 0 }}
+                              disabled={!canBuy}
+                              onClick={() => unlockTechNode(node.id, node.costCredits, node.costAlloy)}
+                            >
+                              {!reqMet
+                                ? `REQ T${node.tier - 1}`
+                                : !bossMet
+                                ? `${node.minBossesDefeated} BOSSES`
+                                : `${node.costCredits} CR · ${node.costAlloy} AL`}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
               </section>
 
               {/* 2-COLUMN BALANCED PERMANENT UPGRADE GRID */}
@@ -1097,21 +1285,22 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
                 </span>
               </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 4 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(6, minmax(0, 1fr))', gap: 3 }}>
                 {(
                   [
                     ['modules', 'MODS'],
+                    ['apex', 'APEX'],
                     ['specimens', 'ORES'],
                     ['synergies', 'SYN'],
-                    ['bosses', 'BOSSES'],
-                    ['depthmap', 'DEPTH'],
+                    ['bosses', 'BOSS'],
+                    ['depthmap', 'MAP'],
                   ] as Array<[LogSubTab, string]>
                 ).map(([k, lbl]) => (
                   <button
                     key={k}
                     type="button"
                     className={`brass-btn ${logSub === k ? '' : 'brass-btn-secondary'}`}
-                    style={{ padding: '7px 2px', fontSize: 10.5 }}
+                    style={{ padding: '7px 1px', fontSize: 10, minWidth: 0 }}
                     onClick={() => {
                       foleyAudio.playRatchetTick();
                       setLogSub(k);
@@ -1121,6 +1310,51 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
                   </button>
                 ))}
               </div>
+
+              {logSub === 'apex' && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: 11.5, fontWeight: 800, color: 'var(--ink-secondary)' }}>
+                    <span>TIER-4 APEX PROTOTYPE FUSIONS</span>
+                    <span style={{ fontFamily: 'var(--font-mono)', color: 'var(--text-gold)' }}>
+                      {(save.discoveredApexFusions ?? []).length}/14 FORGED
+                    </span>
+                  </div>
+                  {APEX_FUSIONS.map((ap) => {
+                    const forged = (save.discoveredApexFusions ?? []).includes(ap.id);
+                    return (
+                      <div
+                        key={ap.id}
+                        className="recessed-readout"
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 10,
+                          padding: 9,
+                          borderRadius: 10,
+                          borderColor: forged ? ap.accentHex : 'var(--brass-main)',
+                          opacity: forged ? 1 : 0.84,
+                        }}
+                      >
+                        <ModuleAtlasIcon category={ap.iconCategory} atlasIndex={ap.iconAtlasIndex} size={46} rarity="prototype" />
+                        <div style={{ flex: 1, minWidth: 0 }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, alignItems: 'center' }}>
+                            <strong style={{ fontSize: 13.5, color: 'var(--ink-primary)' }}>{ap.name}</strong>
+                            <span style={{ fontSize: 10, fontFamily: 'var(--font-mono)', fontWeight: 900, color: forged ? 'var(--text-green)' : 'var(--text-gold)' }}>
+                              {forged ? 'FORGED ✓' : ap.code}
+                            </span>
+                          </div>
+                          <div style={{ fontSize: 11, fontWeight: 900, color: 'var(--text-teal)', marginTop: 2 }}>
+                            {ap.pair[0]} + {ap.pair[1]}
+                          </div>
+                          <div style={{ fontSize: 11.5, color: 'var(--ink-secondary)', marginTop: 2, lineHeight: 1.3 }}>
+                            {ap.signatureEffect}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
 
               {logSub === 'modules' && (
                 <>
@@ -1955,8 +2189,62 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
               </button>
             </div>
             <div style={{ fontSize: 12.5, color: 'var(--ink-secondary)', marginBottom: 10 }}>
-              Complete marine contracts during dives for steady Credits &amp; Scrap Alloy. Finishing all 3 issues a fresh scaled batch automatically!
+              Complete marine contracts and 3-stage chained expeditions across dives for steady Credits &amp; Scrap Alloy.
             </div>
+
+            {/* B6: MULTI-DIVE 3-STAGE CHAINED EXPEDITION CONTRACT */}
+            <div
+              className="recessed-readout"
+              style={{
+                padding: 11,
+                borderRadius: 10,
+                border: `2px solid ${chainReadyToClaim ? 'var(--safety-yellow)' : 'var(--turquoise)'}`,
+                marginBottom: 10,
+                background: 'linear-gradient(135deg, rgba(18,184,201,0.12) 0%, rgba(245,187,10,0.10) 100%)',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                <span className="brass-strip" style={{ fontSize: 10 }}>
+                  EXPEDITION CHAIN #{expChain.chainIndex + 1} · STAGE {expChain.stage}/3
+                </span>
+                {chainReadyToClaim ? (
+                  <button
+                    type="button"
+                    className="brass-btn"
+                    style={{ padding: '5px 10px', fontSize: 11 }}
+                    onClick={() => {
+                      foleyAudio.playCrystalCollect(5);
+                      f7Bridge.impact('heavy');
+                      onClaimExpeditionChain();
+                    }}
+                  >
+                    CLAIM +{expChainStageDef.rewardCredits} CR
+                  </button>
+                ) : (
+                  <span style={{ fontSize: 11.5, fontFamily: 'var(--font-mono)', fontWeight: 900, color: 'var(--text-teal)' }}>
+                    {expChain.progress}/{expChainStageDef.target}
+                  </span>
+                )}
+              </div>
+              <div style={{ fontSize: 13.5, fontWeight: 900, color: 'var(--ink-primary)', marginTop: 6 }}>
+                {expChainStageDef.title}
+              </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 5 }}>
+                <div style={{ flex: 1, height: 6, borderRadius: 4, background: 'var(--bg-inset)', overflow: 'hidden' }}>
+                  <div
+                    style={{
+                      width: `${Math.min(100, Math.round((expChain.progress / Math.max(1, expChainStageDef.target)) * 100))}%`,
+                      height: '100%',
+                      background: chainReadyToClaim ? '#23C97F' : '#F5BB0A',
+                    }}
+                  />
+                </div>
+                <span style={{ fontSize: 11, fontFamily: 'var(--font-mono)', fontWeight: 900, color: 'var(--text-gold)' }}>
+                  +{expChainStageDef.rewardCredits} CR · +{expChainStageDef.rewardAlloy} AL
+                </span>
+              </div>
+            </div>
+
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               {activeContracts.map((c) => {
                 const done = c.progress >= c.target;
@@ -2001,6 +2289,86 @@ export const BargeDrydock: React.FC<BargeDrydockProps> = ({
                       <span style={{ fontSize: 11, fontFamily: 'var(--font-mono)', fontWeight: 800, color: 'var(--text-gold)' }}>
                         +{c.rewardCredits} CR · +{c.rewardScrap} AL
                       </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* B4: 12 HANDCRAFTED ENGINEERING TRIALS MODAL */}
+      {showTrials && (
+        <div className="modal-backdrop" onClick={() => setShowTrials(false)}>
+          <div className="marine-plate modal-scroll" style={{ padding: 15 }} onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
+              <span className="brass-strip">
+                ENGINEERING TRIALS ({(save.completedTrials ?? []).length}/12 MEDALS)
+              </span>
+              <button
+                type="button"
+                className="brass-btn brass-btn-secondary"
+                style={{ padding: '5px 12px', fontSize: 12 }}
+                onClick={() => setShowTrials(false)}
+              >
+                CLOSE
+              </button>
+            </div>
+            <div style={{ fontSize: 12, color: 'var(--ink-secondary)', marginBottom: 10 }}>
+              12 handcrafted rule-twist expeditions awarding Commendation Medals, large Alloy payouts, and Research Rank points.
+            </div>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {ENGINEERING_TRIALS.map((tr) => {
+                const done = (save.completedTrials ?? []).includes(tr.id);
+                const diffCol =
+                  tr.difficulty === 'EXTREME'
+                    ? 'var(--text-danger)'
+                    : tr.difficulty === 'HARD'
+                    ? 'var(--text-warn)'
+                    : 'var(--text-teal)';
+                return (
+                  <div
+                    key={tr.id}
+                    className="recessed-readout"
+                    style={{
+                      padding: 10,
+                      borderRadius: 10,
+                      borderColor: done ? 'var(--emerald-ok)' : 'var(--brass-main)',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                      <div>
+                        <span style={{ fontSize: 10, fontWeight: 900, fontFamily: 'var(--font-mono)', color: diffCol }}>
+                          {tr.code} · {tr.difficulty}
+                        </span>
+                        <div style={{ fontSize: 14, fontWeight: 900, color: 'var(--ink-primary)' }}>{tr.name}</div>
+                      </div>
+                      {done ? (
+                        <span style={{ fontSize: 11, fontWeight: 900, color: 'var(--text-green)' }}>MEDAL ★</span>
+                      ) : (
+                        <span style={{ fontSize: 10.5, fontFamily: 'var(--font-mono)', fontWeight: 900, color: 'var(--text-gold)' }}>
+                          +{tr.rewardCredits} CR · +{tr.rewardAlloy} AL
+                        </span>
+                      )}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: 'var(--ink-secondary)', marginTop: 4 }}>{tr.ruleSummary}</div>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginTop: 6 }}>
+                      <span style={{ fontSize: 11.5, fontWeight: 800, color: 'var(--text-teal)' }}>GOAL: {tr.goalSummary}</span>
+                      <button
+                        type="button"
+                        className="brass-btn"
+                        style={{ padding: '6px 11px', fontSize: 11, flexShrink: 0 }}
+                        onClick={() => {
+                          foleyAudio.unlock();
+                          foleyAudio.playDockLatch();
+                          f7Bridge.impact('heavy');
+                          setShowTrials(false);
+                          onLaunchDive('trial', tr.startDepthM, undefined, tr.id);
+                        }}
+                      >
+                        LAUNCH
+                      </button>
                     </div>
                   </div>
                 );

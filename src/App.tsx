@@ -9,6 +9,7 @@ import { DailyRewardsModal, OfflineRewardModal, OnboardingModal, RunSummaryModal
 import { CAMPAIGN_ACTS, isCampaignActComplete } from './game/campaign';
 import { generateContracts } from './game/economy';
 import { computeOfflineReward, getTodayDateStr, loadSave, type OfflineWinchReward, writeSave } from './game/saveSystem';
+import { getExpeditionChainStage } from './game/trials';
 import type { DiveMode, OreId, RunSummary, SaveDataV1 } from './game/types';
 import { DAILY_REWARDS, HULL_MAP, WINCH_CHECKPOINTS } from './game/worldData';
 import { f7Bridge } from './native/f7Bridge';
@@ -16,7 +17,7 @@ import { f7Bridge } from './native/f7Bridge';
 export const App: React.FC = () => {
   const [save, setSave] = useState<SaveDataV1>(() => loadSave());
   const [screen, setScreen] = useState<'splash' | 'intro' | 'barge' | 'dive'>('splash');
-  const [activeDive, setActiveDive] = useState<{ mode: DiveMode; startDepthM: number; customSeed?: string }>({
+  const [activeDive, setActiveDive] = useState<{ mode: DiveMode; startDepthM: number; customSeed?: string; trialId?: string }>({
     mode: 'expedition',
     startDepthM: 0,
   });
@@ -112,9 +113,9 @@ export const App: React.FC = () => {
     enterBarge();
   };
 
-  const handleLaunchDive = (mode: DiveMode, startDepthM: number, customSeed?: string) => {
+  const handleLaunchDive = (mode: DiveMode, startDepthM: number, customSeed?: string, trialId?: string) => {
     setLastSummary(null);
-    setActiveDive({ mode, startDepthM, customSeed });
+    setActiveDive({ mode, startDepthM, customSeed, trialId });
     setScreen('dive');
   };
 
@@ -149,6 +150,18 @@ export const App: React.FC = () => {
     [updateSave]
   );
 
+  const handleDiscoverApexFusion = useCallback(
+    (apexId: string) => {
+      updateSave((prev) => ({
+        ...prev,
+        discoveredApexFusions: (prev.discoveredApexFusions ?? []).includes(apexId)
+          ? prev.discoveredApexFusions
+          : [...(prev.discoveredApexFusions ?? []), apexId],
+      }));
+    },
+    [updateSave]
+  );
+
   const handleFinishRun = (
     summary: RunSummary,
     delta: {
@@ -158,6 +171,9 @@ export const App: React.FC = () => {
       cratesBroken: number;
       vaultsBreached: number;
       relaysActivated: number;
+      branchesTaken: number;
+      locksCracked: number;
+      apexFusionsForged: number;
       gauntletWavesCleared: number;
       installedModules: string[];
     }
@@ -187,6 +203,35 @@ export const App: React.FC = () => {
         return { ...c, progress: Math.min(c.target, nextProg) };
       });
 
+      // Update Per-Hull Personal Best Records & Mastery Milestones!
+      const prevRec = prev.hullRecords?.[prev.selectedHull] ?? { maxDepthM: 0, bossesDefeated: 0, extractions: 0 };
+      const nextHullRecords = {
+        ...(prev.hullRecords ?? {}),
+        [prev.selectedHull]: {
+          maxDepthM: Math.max(prevRec.maxDepthM, Math.round(summary.maxDepthM)),
+          bossesDefeated: prevRec.bossesDefeated + summary.bossesDestroyed,
+          extractions: prevRec.extractions + (summary.extracted ? 1 : 0),
+        },
+      };
+
+      // Update 12 Engineering Trials completion medals!
+      const nextCompletedTrials =
+        summary.trialPassed && summary.trialId && !(prev.completedTrials ?? []).includes(summary.trialId)
+          ? [...(prev.completedTrials ?? []), summary.trialId]
+          : (prev.completedTrials ?? []);
+
+      // Advance Multi-Dive Chained Expedition Contract progress!
+      const chain = prev.expeditionChain ?? { chainIndex: 0, stage: 1, progress: 0 };
+      const stageDef = getExpeditionChainStage(chain.chainIndex, chain.stage);
+      let chainAdd = 0;
+      if (stageDef.kind === 'branches_taken') chainAdd = delta.branchesTaken + (delta.locksCracked > 0 ? 1 : 0);
+      else if (stageDef.kind === 'ores_mined') chainAdd = summary.oresMined;
+      else if (stageDef.kind === 'bosses_or_trials') chainAdd = summary.bossesDestroyed + (summary.trialPassed ? 1 : 0);
+      const nextChain = {
+        ...chain,
+        progress: Math.min(stageDef.target, chain.progress + chainAdd),
+      };
+
       return {
         ...prev,
         credits: prev.credits + summary.creditsBanked,
@@ -194,6 +239,9 @@ export const App: React.FC = () => {
         winchCheckpointDepthM: newCheckpoint,
         dailySeedPlayedDate: summary.mode === 'daily' ? today : prev.dailySeedPlayedDate,
         contracts: updatedContracts,
+        hullRecords: nextHullRecords,
+        completedTrials: nextCompletedTrials,
+        expeditionChain: nextChain,
         stats: {
           ...prev.stats,
           totalDives: nextTotalDives,
@@ -207,6 +255,9 @@ export const App: React.FC = () => {
           beaconsDocked: prev.stats.beaconsDocked + delta.beaconsDocked,
           vaultsBreached: (prev.stats.vaultsBreached ?? 0) + delta.vaultsBreached,
           relaysActivated: (prev.stats.relaysActivated ?? 0) + delta.relaysActivated,
+          branchesTaken: (prev.stats.branchesTaken ?? 0) + delta.branchesTaken,
+          locksCracked: (prev.stats.locksCracked ?? 0) + delta.locksCracked,
+          apexFusionsForged: (prev.stats.apexFusionsForged ?? 0) + delta.apexFusionsForged,
           gauntletBestWave: Math.max(prev.stats.gauntletBestWave ?? 0, delta.gauntletWavesCleared),
           ascensionUnlocked: nextAscUnlocked,
           dailyBestScore: summary.dailyScore
@@ -224,6 +275,26 @@ export const App: React.FC = () => {
     setScreen('barge');
     void f7Bridge.setBannerVisible(true);
     void f7Bridge.showInterstitialIfReady(nextTotalDives);
+  };
+
+  const handleClaimExpeditionChain = () => {
+    updateSave((prev) => {
+      const chain = prev.expeditionChain ?? { chainIndex: 0, stage: 1, progress: 0 };
+      const stageDef = getExpeditionChainStage(chain.chainIndex, chain.stage);
+      if (chain.progress < stageDef.target) return prev;
+      const nextStage = chain.stage >= 3 ? 1 : chain.stage + 1;
+      const nextChainIdx = chain.stage >= 3 ? chain.chainIndex + 1 : chain.chainIndex;
+      return {
+        ...prev,
+        credits: prev.credits + stageDef.rewardCredits,
+        scrapAlloy: prev.scrapAlloy + stageDef.rewardAlloy,
+        expeditionChain: { chainIndex: nextChainIdx, stage: nextStage, progress: 0 },
+        stats: {
+          ...prev.stats,
+          totalCreditsEarned: prev.stats.totalCreditsEarned + stageDef.rewardCredits,
+        },
+      };
+    });
   };
 
   const handleClaimCampaignAct = (actNumber: number) => {
@@ -316,6 +387,7 @@ export const App: React.FC = () => {
           onLaunchDive={handleLaunchDive}
           onUpdateSave={updateSave}
           onClaimContract={handleClaimContract}
+          onClaimExpeditionChain={handleClaimExpeditionChain}
           onClaimCampaignAct={handleClaimCampaignAct}
           onOpenDaily={() => setShowDaily(true)}
           onOpenOffline={() => setShowOfflineModal(true)}
@@ -333,10 +405,12 @@ export const App: React.FC = () => {
           mode={activeDive.mode}
           startDepthM={activeDive.startDepthM}
           customSeedCode={activeDive.customSeed}
+          trialId={activeDive.trialId}
           pauseSignal={divePauseSignal}
           onDiscoverOre={handleDiscoverOre}
           onBossDefeated={handleBossDefeated}
           onModuleInstalled={handleModuleInstalled}
+          onDiscoverApexFusion={handleDiscoverApexFusion}
           onFinishRun={handleFinishRun}
         />
       )}
@@ -368,7 +442,7 @@ export const App: React.FC = () => {
           summary={lastSummary}
           hullName={hullName}
           onReturnBarge={() => setLastSummary(null)}
-          onDiveAgain={() => handleLaunchDive(activeDive.mode, activeDive.startDepthM)}
+          onDiveAgain={() => handleLaunchDive(activeDive.mode, activeDive.startDepthM, activeDive.customSeed, activeDive.trialId)}
         />
       )}
     </div>

@@ -58,7 +58,9 @@ export function computeResearchRank(save: SaveDataV1): {
   const points =
     save.discoveredModules.length +
     save.discoveredOres.length * 4 +
-    save.defeatedBosses.length * 10;
+    save.defeatedBosses.length * 10 +
+    (save.discoveredApexFusions?.length ?? 0) * 8 +
+    (save.completedTrials?.length ?? 0) * 6;
   const rank = Math.max(1, Math.floor(points / 5) + 1);
   const nextRankPoints = rank * 5;
   return {

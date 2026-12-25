@@ -1,12 +1,21 @@
 import { describe, expect, it } from 'vitest';
 import { ObjectPool, SpatialHashGrid } from '../engine/spatialGrid';
 import { hashSeedString, TrenchWorldGenerator, type WorldEntity } from '../engine/worldGen';
+import { APEX_FUSIONS, getEligibleApexFusions } from './apexFusions';
 import { getAscensionProfile } from './ascension';
 import { CAMPAIGN_ACTS, HULL_LIVERIES } from './campaign';
 import { MODULE_CATALOG } from './catalog';
 import { computeResearchRank, generateContracts, getUpgradeCost, REFINERY_RATES } from './economy';
 import { computeOfflineReward, createDefaultSave, exportSaveCode, importSaveCode } from './saveSystem';
 import { computeActiveSynergies, SYNERGY_LIST } from './synergies';
+import { computeTechTreeBonuses, TECH_TREE_NODES } from './techTree';
+import {
+  computeHullMilestoneTier,
+  ENGINEERING_TRIALS,
+  getExpeditionChainStage,
+  OVERLOADED_RELICS,
+  TRENCH_BRANCHES,
+} from './trials';
 import { ACHIEVEMENTS, ATLAS_META, HULLS, ORES, STRATA } from './worldData';
 
 describe('Abyssal Rig Catalog, Synergies & Compliance', () => {
@@ -68,6 +77,30 @@ describe('Abyssal Rig Catalog, Synergies & Compliance', () => {
     for (const liv of HULL_LIVERIES) {
       expect(liv.name).not.toMatch(banned);
       expect(liv.unlockRequirementText).not.toMatch(banned);
+    }
+    for (const node of TECH_TREE_NODES) {
+      expect(node.name).not.toMatch(banned);
+      expect(node.description).not.toMatch(banned);
+    }
+    for (const ap of APEX_FUSIONS) {
+      expect(ap.name).not.toMatch(banned);
+      expect(ap.description).not.toMatch(banned);
+      expect(ap.signatureEffect).not.toMatch(banned);
+    }
+    for (const tr of ENGINEERING_TRIALS) {
+      expect(tr.name).not.toMatch(banned);
+      expect(tr.ruleSummary).not.toMatch(banned);
+      expect(tr.goalSummary).not.toMatch(banned);
+    }
+    for (const br of TRENCH_BRANCHES) {
+      expect(br.name).not.toMatch(banned);
+      expect(br.upside).not.toMatch(banned);
+      expect(br.risk).not.toMatch(banned);
+    }
+    for (const rel of OVERLOADED_RELICS) {
+      expect(rel.name).not.toMatch(banned);
+      expect(rel.upside).not.toMatch(banned);
+      expect(rel.tradeoff).not.toMatch(banned);
     }
   });
 
@@ -187,5 +220,70 @@ describe('Abyssal Rig Catalog, Synergies & Compliance', () => {
     expect(restored!.credits).toBe(777);
     expect(restored!.starterLoadout).toEqual(['drills_01']);
     expect(importSaveCode('INVALID_CODE')).toBeNull();
+  });
+
+  it('verifies 18-Node Tech Tree, 14 Apex Fusions, 12 Trials, Trench Branches, Per-Hull Mastery & Chained Contracts', () => {
+    // 18-Node Tech Tree (3 branches x 6 tiers)
+    expect(TECH_TREE_NODES.length).toBe(18);
+    const baseBonus = computeTechTreeBonuses([]);
+    expect(baseBonus.maxCapsules).toBe(1);
+    const fullBonus = computeTechTreeBonuses(TECH_TREE_NODES.map((n) => n.id));
+    expect(fullBonus.maxCapsules).toBe(2);
+    expect(fullBonus.freeFirstReroll).toBe(true);
+    expect(fullBonus.autoBulkheadSeal).toBe(true);
+    expect(fullBonus.bonusDrones).toBe(2);
+
+    // 14 Apex Engineering Prototype Fusions
+    expect(APEX_FUSIONS.length).toBe(14);
+    const eligible = getEligibleApexFusions(
+      {
+        'Voltaic-Arc': 2,
+        'Heavy-Drill': 2,
+        'Sonic-Pulse': 0,
+        'Thermal-Vent': 0,
+        'Hydro-Pressure': 0,
+        'Ballast-Drift': 0,
+        'Salvage-Magnet': 0,
+      },
+      [],
+      false
+    );
+    expect(eligible.some((e) => e.id === 'apex_plasma_bore')).toBe(true);
+
+    // 12 Handcrafted Engineering Trials
+    expect(ENGINEERING_TRIALS.length).toBe(12);
+    const blackout = ENGINEERING_TRIALS.find((t) => t.id === 'trial_blackout')!;
+    expect(blackout.modifiers.blackoutHeadlamp).toBe(true);
+    expect(
+      blackout.checkGoal({
+        extracted: true,
+        maxDepthM: 360,
+        oresMined: 5,
+        bossesDestroyed: 0,
+        minesCleared: 2,
+        turretsDisabled: 0,
+        durationSec: 60,
+        apexFusedCount: 0,
+        cargoKgExtracted: 30,
+      })
+    ).toBe(true);
+
+    // 4 Trench Branches + 6 Overloaded Relics + WorldGen Fab Bench / Lock Vault spawns
+    expect(TRENCH_BRANCHES.length).toBe(4);
+    expect(OVERLOADED_RELICS.length).toBe(6);
+    const gen = new TrenchWorldGenerator(hashSeedString('BRANCH-TEST'), 'expedition', 1);
+    gen.setBranchModifier(TRENCH_BRANCHES[1]); // Derelict Armory
+    const ents: WorldEntity[] = [];
+    for (let y = 0; y <= 6000; y += 400) gen.ensureChunksAround(y, ents);
+    expect(ents.some((e) => e.kind === 'lock_vault')).toBe(true);
+    expect(ents.some((e) => e.kind === 'fab_bench')).toBe(true);
+
+    // Per-Hull Mastery Milestones & Multi-Dive Expedition Chains
+    const hm = computeHullMilestoneTier({ maxDepthM: 1400, bossesDefeated: 2, extractions: 4 });
+    expect(hm.tier).toBe(4);
+    expect(hm.bonusPct).toBe(20);
+    const s1 = getExpeditionChainStage(0, 1);
+    const s3 = getExpeditionChainStage(1, 3);
+    expect(s3.rewardCredits).toBeGreaterThan(s1.rewardCredits);
   });
 });

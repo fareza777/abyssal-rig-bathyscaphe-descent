@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { foleyAudio } from '../audio/foleyAudio';
+import { APEX_FUSION_MAP } from '../game/apexFusions';
 import { MODULE_MAP } from '../game/catalog';
 import type { OfflineWinchReward } from '../game/saveSystem';
 import type { RunSummary, SaveDataV1 } from '../game/types';
@@ -280,12 +281,35 @@ export const RunSummaryModal: React.FC<RunSummaryModalProps> = ({
     <div className="modal-backdrop">
       <div className="marine-plate" style={{ padding: 18, width: '100%' }}>
         <div className="brass-strip" style={{ marginBottom: 8 }}>
-          {summary.extracted ? 'EXTRACTION CONFIRMED' : 'WINCH SALVAGE RECOVERY'}
+          {summary.trialId
+            ? summary.trialPassed
+              ? 'ENGINEERING TRIAL PASSED ★'
+              : 'ENGINEERING TRIAL INCOMPLETE'
+            : summary.extracted
+            ? 'EXTRACTION CONFIRMED'
+            : 'WINCH SALVAGE RECOVERY'}
         </div>
-        <h2 style={{ margin: '0 0 4px', fontSize: 22, color: summary.extracted ? 'var(--text-green)' : 'var(--text-warn)' }}>
-          {summary.extracted ? 'Clean Hoist Complete' : 'Hull Recovered'}
+        <h2 style={{ margin: '0 0 4px', fontSize: 22, color: summary.extracted || summary.trialPassed ? 'var(--text-green)' : 'var(--text-warn)' }}>
+          {summary.trialPassed ? 'Trial Commendation Earned' : summary.extracted ? 'Clean Hoist Complete' : 'Hull Recovered'}
         </h2>
-        <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--ink-secondary)', marginBottom: 14 }}>{summary.reason}</div>
+        <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--ink-secondary)', marginBottom: 12 }}>{summary.reason}</div>
+        {summary.trialPassed && ((summary.trialBonusCredits ?? 0) > 0 || (summary.trialBonusAlloy ?? 0) > 0) && (
+          <div
+            style={{
+              marginBottom: 12,
+              padding: '7px 10px',
+              borderRadius: 8,
+              border: '1.5px solid var(--emerald-ok)',
+              background: 'rgba(20, 175, 110, 0.16)',
+              fontSize: 12,
+              fontWeight: 900,
+              fontFamily: 'var(--font-mono)',
+              color: 'var(--text-green)',
+            }}
+          >
+            TRIAL BONUS: +{summary.trialBonusCredits ?? 0} CR · +{summary.trialBonusAlloy ?? 0} AL
+          </div>
+        )}
 
         <div
           style={{
@@ -326,12 +350,27 @@ export const RunSummaryModal: React.FC<RunSummaryModalProps> = ({
           </div>
         </div>
 
-        {/* Run Build Loadout Icon Strip + Replayable Trench Seed */}
-        {(summary.installedModuleIds && summary.installedModuleIds.length > 0 || summary.seedCode) && (
+        {/* Run Build Loadout Icon Strip + Apex Fusions + Replayable Trench Seed */}
+        {((summary.installedModuleIds && summary.installedModuleIds.length > 0) ||
+          (summary.apexFusedIds && summary.apexFusedIds.length > 0) ||
+          summary.seedCode) && (
           <div style={{ marginBottom: 12 }}>
             {summary.seedCode && (
               <div style={{ fontSize: 11, fontFamily: 'var(--font-mono)', fontWeight: 800, color: 'var(--text-teal)', marginBottom: 6 }}>
                 TRENCH SEED: {summary.seedCode}
+              </div>
+            )}
+            {summary.apexFusedIds && summary.apexFusedIds.length > 0 && (
+              <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginBottom: 6 }}>
+                {summary.apexFusedIds.map((aid) => {
+                  const ap = APEX_FUSION_MAP[aid];
+                  if (!ap) return null;
+                  return (
+                    <span key={aid} className="tag-pill" style={{ color: 'var(--text-gold)', borderColor: ap.accentHex }}>
+                      ★ {ap.name}
+                    </span>
+                  );
+                })}
               </div>
             )}
             {summary.installedModuleIds && summary.installedModuleIds.length > 0 && (

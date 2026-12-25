@@ -572,6 +572,46 @@ class FoleyAudioEngine {
     this.playGeodeShatter();
     this.playImpactExplosion(false);
   }
+
+  /** Deep industrial mechanical horn & hydraulic lock for Boss Entrance (100% non-musical foley) */
+  public playBossIntroKlaxon(): void {
+    if (!this.sfxEnabled) return;
+    this.unlock();
+    if (!this.ctx || !this.brownBuf) return;
+    const now = this.ctx.currentTime;
+    const src = this.ctx.createBufferSource();
+    src.buffer = this.brownBuf;
+    const bp = this.ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(118, now);
+    bp.frequency.exponentialRampToValueAtTime(76, now + 0.72);
+    bp.Q.value = 5.5;
+    const g = this.ctx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.32, now + 0.08);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.78);
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(this.ctx.destination);
+    src.start(now, 0, 0.82);
+    this.playHullCreak(0.85);
+  }
+
+  /** Heavy pneumatic press & capacitor discharge when forging an Apex Prototype Fusion */
+  public playApexFusionForge(): void {
+    if (!this.sfxEnabled) return;
+    this.playDockLatch();
+    this.playShieldDeflect();
+    this.playThermalSteamHiss(0.75);
+  }
+
+  /** Pressurized extraction lock airlock seal release + bubble cascade */
+  public playLockVaultComplete(): void {
+    if (!this.sfxEnabled) return;
+    this.playDockLatch();
+    this.playBallastPurge();
+    this.playCrystalCollect(5);
+  }
 }
 
 export const foleyAudio = new FoleyAudioEngine();

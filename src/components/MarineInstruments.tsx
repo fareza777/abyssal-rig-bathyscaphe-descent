@@ -83,6 +83,7 @@ interface AnalogBrassGaugeProps {
   subText?: string;
   ratio: number;
   warning?: boolean;
+  tremor?: number; // 0..1 subtle dial needle tremor on recoil/crush
   size?: number;
   accentColor?: string;
   invertDanger?: boolean;
@@ -94,12 +95,14 @@ export const AnalogBrassGauge: React.FC<AnalogBrassGaugeProps> = ({
   subText,
   ratio,
   warning = false,
+  tremor = 0,
   size = 76,
   accentColor = '#0E9CB0',
   invertDanger = false,
 }) => {
   const clamped = Math.max(0, Math.min(1, ratio));
-  const deg = -128 + clamped * 256;
+  const jitterDeg = tremor > 0.05 ? Math.sin(Date.now() * 0.06) * tremor * 5.5 : 0;
+  const deg = -128 + clamped * 256 + jitterDeg;
   const dangerStart = invertDanger ? -128 : 56;
   const dangerEnd = invertDanger ? -56 : 128;
 
@@ -168,6 +171,7 @@ interface PressurizedCargoHopperProps {
   maxCargoKg: number;
   cargoValue: number;
   chunks: CargoChunkItem[];
+  tiltNorm?: number; // -1..1 liquid slosh physics matching submersible bank!
 }
 
 export const PressurizedCargoHopper: React.FC<PressurizedCargoHopperProps> = ({
@@ -175,8 +179,11 @@ export const PressurizedCargoHopper: React.FC<PressurizedCargoHopperProps> = ({
   maxCargoKg,
   cargoValue,
   chunks,
+  tiltNorm = 0,
 }) => {
   const fillPct = Math.min(100, Math.round((cargoKg / Math.max(1, maxCargoKg)) * 100));
+  const sloshDeg = Math.max(-14, Math.min(14, -tiltNorm * 13));
+  const chunkShiftPx = Math.round(tiltNorm * 4);
   return (
     <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 3 }}>
       <div className="cargo-hopper" aria-label={`Cargo Bay ${cargoKg} of ${maxCargoKg} kg`}>
@@ -184,12 +191,15 @@ export const PressurizedCargoHopper: React.FC<PressurizedCargoHopperProps> = ({
           <div
             style={{
               position: 'absolute',
-              left: 0,
-              right: 0,
-              bottom: 0,
-              height: `${fillPct}%`,
-              background: 'linear-gradient(180deg, rgba(64,235,230,0.26) 0%, rgba(12,115,132,0.5) 100%)',
-              transition: 'height 220ms cubic-bezier(0.22, 1.2, 0.36, 1)',
+              left: -10,
+              right: -10,
+              bottom: -8,
+              height: `${Math.min(108, fillPct + 8)}%`,
+              background: 'linear-gradient(180deg, rgba(96,248,246,0.42) 0%, rgba(16,136,154,0.58) 28%, rgba(8,82,102,0.72) 100%)',
+              transform: `rotate(${sloshDeg}deg)`,
+              transformOrigin: '50% 0%',
+              borderTop: fillPct > 2 ? '2px solid rgba(185, 252, 255, 0.85)' : 'none',
+              transition: 'height 220ms cubic-bezier(0.22, 1.2, 0.36, 1), transform 140ms ease-out',
             }}
           />
           {chunks.map((c) => {
@@ -204,9 +214,10 @@ export const PressurizedCargoHopper: React.FC<PressurizedCargoHopperProps> = ({
                   position: 'absolute',
                   width: 18,
                   height: 18,
-                  left: `calc(${Math.round(c.xNorm * 100)}% - 9px)`,
+                  left: `calc(${Math.round(c.xNorm * 100)}% - 9px + ${chunkShiftPx}px)`,
                   bottom: `calc(${Math.round(c.yNorm * 100)}% - 6px)`,
-                  transform: `rotate(${c.rotDeg}deg)`,
+                  transform: `rotate(${c.rotDeg + Math.round(sloshDeg * 0.5)}deg)`,
+                  transition: 'left 140ms ease-out, transform 140ms ease-out',
                   filter: 'drop-shadow(0 1px 2px rgba(0,0,0,0.6))',
                 }}
               />

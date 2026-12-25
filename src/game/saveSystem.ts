@@ -38,6 +38,15 @@ export function createDefaultSave(): SaveDataV1 {
     selectedLivery: 'survey_yellow',
     campaignClaimedActs: [],
     starterLoadout: [],
+    techTreeUnlocked: [],
+    discoveredApexFusions: [],
+    completedTrials: [],
+    hullRecords: {},
+    expeditionChain: {
+      chainIndex: 0,
+      stage: 1,
+      progress: 0,
+    },
     settings: {
       theme: 'light', // F7 Developer Standard: Light Mode Default!
       sfxEnabled: true,
@@ -47,6 +56,7 @@ export function createDefaultSave(): SaveDataV1 {
       fpsMode: '60',
       autoFire: false,
       leftHanded: false,
+      seaState: 'auto',
     },
     stats: {
       totalDives: 0,
@@ -65,6 +75,9 @@ export function createDefaultSave(): SaveDataV1 {
       vaultsBreached: 0,
       relaysActivated: 0,
       gauntletBestWave: 0,
+      branchesTaken: 0,
+      locksCracked: 0,
+      apexFusionsForged: 0,
     },
     permanentUpgrades: {
       hullReinforcement: 0,
@@ -97,6 +110,18 @@ function mergeWithDefaults(raw: Partial<SaveDataV1> | null | undefined): SaveDat
     selectedLivery: raw.selectedLivery ?? 'survey_yellow',
     campaignClaimedActs: Array.isArray(raw.campaignClaimedActs) ? raw.campaignClaimedActs : [],
     starterLoadout: Array.isArray(raw.starterLoadout) ? raw.starterLoadout.slice(0, 2) : [],
+    techTreeUnlocked: Array.isArray(raw.techTreeUnlocked) ? raw.techTreeUnlocked : [],
+    discoveredApexFusions: Array.isArray(raw.discoveredApexFusions) ? raw.discoveredApexFusions : [],
+    completedTrials: Array.isArray(raw.completedTrials) ? raw.completedTrials : [],
+    hullRecords: raw.hullRecords && typeof raw.hullRecords === 'object' ? raw.hullRecords : {},
+    expeditionChain:
+      raw.expeditionChain && typeof raw.expeditionChain === 'object'
+        ? {
+            chainIndex: Math.max(0, Math.floor(raw.expeditionChain.chainIndex ?? 0)),
+            stage: Math.max(1, Math.min(3, Math.floor(raw.expeditionChain.stage ?? 1))),
+            progress: Math.max(0, Math.floor(raw.expeditionChain.progress ?? 0)),
+          }
+        : def.expeditionChain,
     settings: { ...def.settings, ...(raw.settings ?? {}) },
     stats: { ...def.stats, ...(raw.stats ?? {}) },
     permanentUpgrades: { ...def.permanentUpgrades, ...(raw.permanentUpgrades ?? {}) },

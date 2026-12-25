@@ -129,7 +129,9 @@ export interface HullDef {
   starterTag: SynergyTag;
 }
 
-export type DiveMode = 'expedition' | 'daily' | 'endless' | 'gauntlet';
+export type DiveMode = 'expedition' | 'daily' | 'endless' | 'gauntlet' | 'trial';
+
+export type SeaStateMode = 'auto' | 'morning' | 'noon' | 'golden' | 'night';
 
 export type HullLiveryId =
   | 'survey_yellow'
@@ -147,6 +149,7 @@ export interface GameSettings {
   fpsMode?: '60' | '30';
   autoFire?: boolean;
   leftHanded?: boolean;
+  seaState?: SeaStateMode;
 }
 
 export interface AchievementDef {
@@ -175,6 +178,9 @@ export interface PlayerStats {
   vaultsBreached: number;
   relaysActivated: number;
   gauntletBestWave: number;
+  branchesTaken?: number;
+  locksCracked?: number;
+  apexFusionsForged?: number;
 }
 
 export interface DiveContract {
@@ -213,6 +219,15 @@ export interface SaveDataV1 {
   selectedLivery: HullLiveryId;
   campaignClaimedActs: number[];
   starterLoadout: string[]; // 1-2 pinned permanent starter modules from discovered Tech Log!
+  techTreeUnlocked: string[]; // 18-node Barge Engineering Tech Tree
+  discoveredApexFusions: string[]; // 14 Tier-4 Apex Prototype Fusions
+  completedTrials: string[]; // 12 Handcrafted Engineering Trials
+  hullRecords: Partial<Record<HullId, { maxDepthM: number; bossesDefeated: number; extractions: number }>>;
+  expeditionChain: {
+    chainIndex: number;
+    stage: number; // 1..3
+    progress: number;
+  };
   settings: GameSettings;
   stats: PlayerStats;
   permanentUpgrades: {
@@ -266,14 +281,24 @@ export interface HudTelemetry {
   };
   nearBeacon: boolean;
   nearRelay: boolean;
+  nearFabBench: boolean;
   nearSurface: boolean;
   beaconArrowDir: number | null;
   stratumBanner: { index: number; name: string; depthLabel: string } | null;
+  bossIntroCard: { name: string; code: string; stratumIndex: number } | null;
+  activeBranchName: string | null;
+  activeTrialName: string | null;
+  lockVaultProgress: number | null; // 0..1 when holding inside Pressurized Extraction Lock!
+  activeApexIds: string[];
+  subTiltNorm: number; // -1..1 for Pressurized Cargo Hopper liquid slosh physics
+  recoilPulse: number; // 0..1 for analog dial tremor feedback
   miningCombo: number;
   shieldActive: boolean;
   inThermalPlume: boolean;
   crushOverclock: boolean;
   capsuleAvailable: boolean;
+  capsulesLeft: number;
+  weaponsDisabled: boolean;
   stratumMechanic: string;
   drillHeatRatio: number;
   hoisting: boolean;
@@ -295,6 +320,11 @@ export interface RunSummary {
   bossesDestroyed: number;
   modulesUsed: number;
   installedModuleIds?: string[];
+  apexFusedIds?: string[];
+  trialId?: string;
+  trialPassed?: boolean;
+  trialBonusCredits?: number;
+  trialBonusAlloy?: number;
   seedCode?: string;
   durationSec: number;
   dailyScore?: number;
