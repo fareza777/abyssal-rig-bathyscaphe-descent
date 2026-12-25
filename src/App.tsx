@@ -21,6 +21,7 @@ export const App: React.FC = () => {
   const [bannerVisible, setBannerVisible] = useState(false);
   const [showOnboarding, setShowOnboarding] = useState(false);
   const [showDaily, setShowDaily] = useState(false);
+  const [showOfflineModal, setShowOfflineModal] = useState(false);
   const [offlineReward, setOfflineReward] = useState<OfflineWinchReward | null>(null);
   const [lastSummary, setLastSummary] = useState<RunSummary | null>(null);
 
@@ -69,16 +70,13 @@ export const App: React.FC = () => {
   const today = getTodayDateStr();
   const canClaimDaily = save.lastDailyClaimDate !== today;
 
+  // Streamlined zero-modal-spam entry directly onto the Living Animated Barge Deck!
   const enterBarge = () => {
     setScreen('barge');
     void f7Bridge.setBannerVisible(true);
     foleyAudio.setAmbientMode('surface');
-    if (!save.onboardingComplete) {
-      setShowOnboarding(true);
-    } else {
-      const off = computeOfflineReward(save);
-      if (off) setOfflineReward(off);
-    }
+    const off = computeOfflineReward(save);
+    if (off) setOfflineReward(off);
   };
 
   const handleSplashComplete = () => {
@@ -91,7 +89,7 @@ export const App: React.FC = () => {
   };
 
   const handleIntroComplete = () => {
-    updateSave((p) => (p.introSeen ? p : { ...p, introSeen: true }));
+    updateSave((p) => (p.introSeen && p.onboardingComplete ? p : { ...p, introSeen: true, onboardingComplete: true }));
     enterBarge();
   };
 
@@ -195,6 +193,7 @@ export const App: React.FC = () => {
       stats: { ...p.stats, totalCreditsEarned: p.stats.totalCreditsEarned + credits },
     }));
     setOfflineReward(null);
+    setShowOfflineModal(false);
   };
 
   const handleClaimDaily = (mult: 1 | 2) => {
@@ -227,10 +226,12 @@ export const App: React.FC = () => {
         <BargeDrydock
           save={save}
           canClaimDaily={canClaimDaily}
+          offlineReward={offlineReward}
           bannerVisible={bannerVisible}
           onLaunchDive={handleLaunchDive}
           onUpdateSave={updateSave}
           onOpenDaily={() => setShowDaily(true)}
+          onOpenOffline={() => setShowOfflineModal(true)}
           onReplayOnboarding={() => setShowOnboarding(true)}
           onReplayCinematic={() => {
             void f7Bridge.setBannerVisible(false);
@@ -260,7 +261,7 @@ export const App: React.FC = () => {
         />
       )}
 
-      {offlineReward && screen === 'barge' && !showOnboarding && (
+      {offlineReward && showOfflineModal && screen === 'barge' && (
         <OfflineRewardModal reward={offlineReward} onClaim={handleClaimOffline} />
       )}
 

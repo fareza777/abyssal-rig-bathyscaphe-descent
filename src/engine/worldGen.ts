@@ -9,6 +9,7 @@ export type EntityKind =
   | 'rock'
   | 'ore'
   | 'sunken_hull'
+  | 'salvage_crate'
   | 'docking_beacon'
   | 'thermal_vent'
   | 'naval_mine'
@@ -143,7 +144,7 @@ export class TrenchWorldGenerator {
           alive: true,
         });
       }
-      // Early shallow moored contact mine at ~100m so tactical piloting starts right away!
+      // Early shallow moored contact mine at ~95m + starter Riveted Alloy Salvage Crate!
       const mx = rng.range(175, 345);
       out.push({
         id: this.nextEntityId++,
@@ -163,6 +164,28 @@ export class TrenchWorldGenerator {
         phaseTimer: 0,
         originX: mx,
         originY: 355,
+        hitFlash: 0,
+        alive: true,
+      });
+      const cx = mx < 260 ? rng.range(320, 415) : rng.range(105, 195);
+      out.push({
+        id: this.nextEntityId++,
+        kind: 'salvage_crate',
+        x: cx,
+        y: 288,
+        vx: 0,
+        vy: 0,
+        radius: 25,
+        hp: 32,
+        maxHp: 32,
+        spriteKey: 'prop_salvage_crate',
+        rotation: 0.12,
+        stratumIndex: 1,
+        revealedTimer: 0,
+        fireCooldown: 0,
+        phaseTimer: 0,
+        originX: cx,
+        originY: 288,
         hitFlash: 0,
         alive: true,
       });
@@ -241,8 +264,8 @@ export class TrenchWorldGenerator {
       });
     }
 
-    // 3) Docking & Extraction Beacons every 2 chunks (starting chunk 2 ~230m!)
-    if (chunkIdx % 2 === 0 && chunkIdx >= 2) {
+    // 3) Docking & Extraction Beacons every 2 chunks (starting chunk 1 ~165m so first roguelite draft happens fast!)
+    if ((chunkIdx === 1 || chunkIdx % 2 === 0) && chunkIdx >= 1) {
       const bx = Math.max(120, Math.min(WORLD_WIDTH - 120, channelCenterX));
       const by = yTop + CHUNK_HEIGHT * 0.5;
       out.push({
@@ -264,6 +287,34 @@ export class TrenchWorldGenerator {
         phaseTimer: 0,
         originX: bx,
         originY: by,
+        hitFlash: 0,
+        alive: true,
+      });
+    }
+
+    // 3b) Riveted Sunken Alloy Salvage Crates (guaranteed Scrap Alloy + Hull Patch + Credits!)
+    if (rng.next() < 0.72) {
+      const crX = rng.range(90, WORLD_WIDTH - 90);
+      const crY = yTop + rng.range(60, CHUNK_HEIGHT - 60);
+      const crHp = (34 + stratum.index * 16) * ascHpMult;
+      out.push({
+        id: this.nextEntityId++,
+        kind: 'salvage_crate',
+        x: crX,
+        y: crY,
+        vx: 0,
+        vy: 0,
+        radius: 25,
+        hp: crHp,
+        maxHp: crHp,
+        spriteKey: 'prop_salvage_crate',
+        rotation: rng.range(-0.25, 0.25),
+        stratumIndex: stratum.index,
+        revealedTimer: 0,
+        fireCooldown: 0,
+        phaseTimer: 0,
+        originX: crX,
+        originY: crY,
         hitFlash: 0,
         alive: true,
       });

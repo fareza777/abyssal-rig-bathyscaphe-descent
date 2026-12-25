@@ -1013,14 +1013,15 @@ export class DiveEngine {
         }
       }
 
-      if (e.kind === 'rock' || e.kind === 'ore' || e.kind === 'sunken_hull') {
+      if (e.kind === 'rock' || e.kind === 'ore' || e.kind === 'sunken_hull' || e.kind === 'salvage_crate') {
         const dTip = Math.hypot(e.x - drillTipX, e.y - drillTipY);
-        if (dTip < e.radius + this.drillRadius * 0.60) {
+        if (dTip < e.radius + this.drillRadius * 0.62) {
           this.damageEntity(e, drillDps * dt, true);
-          foleyAudio.playDrillTick(e.kind === 'ore');
-          if (Math.random() < dt * 24) {
-            const col = e.oreId ? ORE_MAP[e.oreId].colorHex : '#B0CFD6';
-            this.spawnParticle('spark', (this.px + e.x) * 0.5, (this.py + e.y) * 0.5, (Math.random() - 0.5) * 165, (Math.random() - 0.5) * 165, 3.8, 0.34, col);
+          foleyAudio.playDrillTick(e.kind === 'ore' || e.kind === 'salvage_crate');
+          this.screenShake = Math.max(this.screenShake, 1.3);
+          if (Math.random() < dt * 28) {
+            const col = e.oreId ? ORE_MAP[e.oreId].colorHex : e.kind === 'salvage_crate' ? '#FFD447' : '#B8D4DC';
+            this.spawnParticle('spark', (this.px + e.x) * 0.5, (this.py + e.y) * 0.5, (Math.random() - 0.5) * 185, (Math.random() - 0.5) * 185, 4.0, 0.36, col);
           }
         }
         const minDist = e.radius + 24;
@@ -1229,6 +1230,14 @@ export class DiveEngine {
           life: 16,
         });
       }
+    } else if (e.kind === 'salvage_crate') {
+      const bonusCr = 45 + e.stratumIndex * 28;
+      const bonusAl = 4 + e.stratumIndex * 2;
+      this.runCredits += bonusCr;
+      this.runScrap += bonusAl;
+      this.hull = Math.min(this.maxHull, this.hull + 18);
+      foleyAudio.playDockLatch();
+      this.spawnParticle('text', e.x, e.y - 8, 0, -44, 15, 1.4, '#FFE36E', `+${bonusCr} CR · +${bonusAl} AL`);
     } else if (e.kind === 'sunken_hull') {
       this.runScrap += 7;
       const oreId: OreId = e.stratumIndex >= 4 ? 'titanium' : 'manganese';
@@ -1645,12 +1654,30 @@ export class DiveEngine {
       }
 
       if (e.hp < e.maxHp && e.kind !== 'boss' && e.kind !== 'docking_beacon' && e.kind !== 'thermal_vent') {
-        const bw = 38;
         const pct = Math.max(0, e.hp / e.maxHp);
-        ctx.fillStyle = 'rgba(6,16,24,0.82)';
-        ctx.fillRect(ex - bw / 2, ey - e.radius * sy - 12, bw, 6);
-        ctx.fillStyle = e.kind === 'ore' ? '#3FE5EA' : '#F4B829';
-        ctx.fillRect(ex - bw / 2 + 1, ey - e.radius * sy - 11, (bw - 2) * pct, 4);
+        // Diegetic progressive rock fracture cracks directly across the damaged rock/geode/crate!
+        const dmgRatio = 1 - pct;
+        if (dmgRatio > 0.15) {
+          const rPx = e.radius * sx * 0.78;
+          ctx.save();
+          ctx.strokeStyle = e.kind === 'ore' ? 'rgba(220,255,255,0.85)' : 'rgba(18,32,42,0.82)';
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.moveTo(ex - rPx * 0.5, ey - rPx * 0.3);
+          ctx.lineTo(ex, ey);
+          ctx.lineTo(ex + rPx * 0.55 * dmgRatio, ey + rPx * 0.4 * dmgRatio);
+          if (dmgRatio > 0.45) {
+            ctx.moveTo(ex, ey);
+            ctx.lineTo(ex - rPx * 0.45 * dmgRatio, ey + rPx * 0.6 * dmgRatio);
+          }
+          ctx.stroke();
+          ctx.restore();
+        }
+        const bw = 40;
+        ctx.fillStyle = 'rgba(6,16,24,0.84)';
+        ctx.fillRect(ex - bw / 2, ey - e.radius * sy - 13, bw, 6);
+        ctx.fillStyle = e.kind === 'ore' ? '#3FE5EA' : e.kind === 'salvage_crate' ? '#FFE159' : '#F4B829';
+        ctx.fillRect(ex - bw / 2 + 1, ey - e.radius * sy - 12, (bw - 2) * pct, 4);
       }
     }
 
@@ -1734,6 +1761,56 @@ export class DiveEngine {
         ctx.arc(px, py, p.size * 0.55 * sx, 0, Math.PI * 2);
         ctx.fill();
       }
+      ctx.restore();
+    }
+
+    // 7b) Diegetic Left-Edge Depth Ruler (50m markers scrolling physically with the ocean!)
+    const startM = Math.max(50, Math.floor((cy / PIXELS_PER_METER) / 50) * 50);
+    const endM = Math.ceil(((cy + this.viewH) / PIXELS_PER_METER) / 50) * 50;
+    ctx.save();
+    ctx.font = '800 11px Consolas, monospace';
+    ctx.fillStyle = 'rgba(218, 246, 255, 0.58)';
+    ctx.strokeStyle = 'rgba(218, 246, 255, 0.42)';
+    ctx.lineWidth = 1.5;
+    for (let dm = startM; dm <= endM; dm += 50) {
+      const wy = 52 + dm * PIXELS_PER_METER;
+      const syMark = (wy - cy) * sy;
+      if (syMark < 115 || syMark > this.cssH - 135) continue;
+      ctx.beginPath();
+      ctx.moveTo(0, syMark);
+      ctx.lineTo(14, syMark);
+      ctx.stroke();
+      ctx.fillText(`${dm}m`, 18, syMark + 4);
+    }
+    ctx.restore();
+
+    // 7c) Diegetic Crush-Pressure Arc directly around Bathyscaphe when nearing/exceeding crush depth!
+    const pRatioDiegetic = depthM / Math.max(100, this.pressureRatingM);
+    if (pRatioDiegetic > 0.78) {
+      ctx.save();
+      const dangerCol = pRatioDiegetic > 1.0 ? '#FF4828' : '#FFA828';
+      ctx.strokeStyle = dangerCol;
+      ctx.lineWidth = 3.2;
+      ctx.globalAlpha = 0.65 + 0.35 * Math.sin(this.elapsedSec * 12);
+      ctx.beginPath();
+      ctx.arc(subScrX, subScrY, 44 * sx, -Math.PI * 0.5, -Math.PI * 0.5 + Math.min(1, pRatioDiegetic) * Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // 7d) First-Dive Inline Micro-Hint (zero modal spam — disappears automatically after first ore mined!)
+    if (this.oresMined === 0 && this.elapsedSec < 12 && this.save.stats.totalDives === 0) {
+      ctx.save();
+      ctx.font = '800 12.5px system-ui, -apple-system, sans-serif';
+      ctx.textAlign = 'center';
+      const hintY = Math.min(this.cssH - 150, subScrY + 64);
+      ctx.fillStyle = 'rgba(5, 22, 34, 0.84)';
+      ctx.fillRect(subScrX - 132, hintY - 15, 264, 24);
+      ctx.strokeStyle = '#C48E24';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(subScrX - 132, hintY - 15, 264, 24);
+      ctx.fillStyle = '#FFF5D0';
+      ctx.fillText('DRAG TO PILOT · NUDGE GEODES TO DRILL', subScrX, hintY + 1);
       ctx.restore();
     }
 

@@ -30,7 +30,7 @@ export const DualSplashScreen: React.FC<DualSplashScreenProps> = ({ onComplete }
   useEffect(() => {
     if (phase === 'game') {
       const start = performance.now();
-      const dur = 2300;
+      const dur = 1750;
       let raf = 0;
       const tick = (now: number) => {
         const p = Math.min(1, (now - start) / dur);
